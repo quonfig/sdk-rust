@@ -3,14 +3,18 @@
 //! Until the typed getters land (milestone 4) the runner reads values
 //! through the internal evaluator seam, `quonfig::test_hooks::evaluate`,
 //! and applies a stand-in for the typed-getter contract written in
-//! `tests/eval/get.yaml`. Cases the evaluator cannot answer yet are listed
-//! in `conformance/pending.txt`, which only shrinks (plan section 8).
+//! `tests/eval/get.yaml`. The seam resolves segments, weighted values and
+//! ENV_VAR values; a case's `env_vars` reach the shared client through its
+//! `env_lookup`, never the process environment. Cases the evaluator cannot
+//! answer yet are listed in `conformance/pending.txt`, which only shrinks
+//! (plan section 8).
 
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::OnceLock;
 
-use quonfig::test_hooks::{BootstrapEnv, Evaluation, RawValue, evaluate};
+use quonfig::test_hooks::{BootstrapEnv, Evaluation, RawValue, evaluate, parse_duration};
 use quonfig::{Client, ContextValue, Contexts};
 use serde_json::Value;
 
@@ -104,9 +108,67 @@ pub fn pending_ids(text: &str) -> BTreeSet<String> {
         .collect()
 }
 
+/// The variables every SDK harness sets for every case (sdk-go
+/// `internal/fixtures/test_helpers_test.go` `testEnvVars`).
+/// `MISSING_ENV_VAR` is never set.
+const HARNESS_ENV: &[(&str, &str)] = &[("IS_A_NUMBER", "1234"), ("NOT_A_NUMBER", "not_a_number")];
+
+thread_local! {
+    /// The running case's `env_vars`. A case runs on one thread and the
+    /// evaluator reads ENV_VAR values on the calling thread, so cases can
+    /// run in parallel against one shared client without touching the
+    /// process environment.
+    static CASE_ENV: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+}
+
+/// The shared client's `env_lookup`: the case's `env_vars`, then the
+/// harness variables.
+fn case_env_lookup(name: &str) -> Option<String> {
+    CASE_ENV
+        .with(|env| env.borrow().get(name).cloned())
+        .or_else(|| {
+            HARNESS_ENV
+                .iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| (*v).to_owned())
+        })
+}
+
+/// Sets the case's `env_vars` for this thread until dropped.
+struct CaseEnvGuard;
+
+impl CaseEnvGuard {
+    fn set(env_vars: &Value) -> Result<Self, String> {
+        let mut vars = HashMap::new();
+        if let Some(map) = env_vars.as_object() {
+            for (k, v) in map {
+                // go.ts envVarLines: null is the empty string, anything
+                // else its string form.
+                let v = match v {
+                    Value::Null => String::new(),
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                vars.insert(k.clone(), v);
+            }
+        } else if !env_vars.is_null() {
+            return Err("env_vars is not a map".into());
+        }
+        CASE_ENV.with(|env| *env.borrow_mut() = vars);
+        Ok(Self)
+    }
+}
+
+impl Drop for CaseEnvGuard {
+    fn drop(&mut self) {
+        CASE_ENV.with(|env| env.borrow_mut().clear());
+    }
+}
+
 /// The shared datadir client every case reads: ITD's
 /// `data/integration-tests` workspace in `Production`, with no bootstrap
-/// variables (sdk-go's `mustPublicClient`).
+/// variables (sdk-go's `mustPublicClient`), reading ENV_VAR values through
+/// [`case_env_lookup`].
 fn client() -> Result<&'static Client, String> {
     static CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
     CLIENT
@@ -116,6 +178,7 @@ fn client() -> Result<&'static Client, String> {
                 .datadir(dir)
                 .environment("Production")
                 .bootstrap_env(BootstrapEnv::from_map(HashMap::new()))
+                .env_lookup(case_env_lookup)
                 .build()
                 .map_err(|e| e.to_string())
         })
@@ -139,6 +202,7 @@ pub fn run_case(case: &Value) -> Result<(), String> {
             return Err(format!("client_override {k:?} is not supported yet"));
         }
     }
+    let _env = CaseEnvGuard::set(&case["env_vars"])?;
     let input = &case["input"];
     let key = input["key"]
         .as_str()
@@ -146,42 +210,70 @@ pub fn run_case(case: &Value) -> Result<(), String> {
         .ok_or("case has no input.key or input.flag")?;
     let tiers = context_tiers(&case["contexts"])?;
     let refs: Vec<&Contexts> = tiers.iter().collect();
-    let eval = evaluate(client()?, key, &refs);
-    if let Evaluation::Unsupported(what) = &eval {
-        return Err(format!("{what} is not supported yet"));
-    }
     let expected = &case["expected"];
 
-    let got = if function == "enabled" {
-        let on = matches!(
-            &eval,
-            Evaluation::Match(m) if m.value == RawValue::Bool(true)
-        );
-        Value::Bool(on)
-    } else {
-        let ty = case["type"].as_str().unwrap_or_default();
-        let ty = if ty.is_empty() {
-            infer_type(&expected["value"])?
+    // ITD shared/repeat.ts: evaluate `repeat` times and compare the set of
+    // values seen.
+    if let Some(repeat) = case.get("repeat") {
+        let repeat = repeat
+            .as_u64()
+            .filter(|n| *n >= 1)
+            .ok_or("repeat must be a positive integer")?;
+        let want = expected["values_seen"]
+            .as_array()
+            .filter(|v| !v.is_empty())
+            .ok_or("repeat needs a non-empty expected.values_seen")?;
+        let mut seen: Vec<Value> = Vec::new();
+        for _ in 0..repeat {
+            let got = read(case, function, key, &refs)?;
+            if !seen.iter().any(|v| json_eq(v, &got)) {
+                seen.push(got);
+            }
+        }
+        let same =
+            seen.len() == want.len() && want.iter().all(|w| seen.iter().any(|v| json_eq(v, w)));
+        return if same {
+            Ok(())
         } else {
-            ty
+            Err(format!("values seen {seen:?}, want {want:?}"))
         };
-        if ty == "DURATION" || expected.get("millis").is_some() {
-            return Err("duration reads are not supported until milestone 3b".into());
-        }
-        match typed_read(&eval, ty)? {
-            Some(v) => v,
-            None => input.get("default").cloned().unwrap_or(Value::Null),
-        }
-    };
+    }
 
-    let want = expected
-        .get("value")
-        .ok_or("case has no expected.value (only value reads are supported yet)")?;
+    let got = read(case, function, key, &refs)?;
+    let want = if case["type"] == "DURATION" {
+        expected.get("millis").or_else(|| expected.get("value"))
+    } else {
+        expected.get("value")
+    }
+    .ok_or("case has no expected.value (only value reads are supported yet)")?;
     if json_eq(&got, want) {
         Ok(())
     } else {
+        let eval = evaluate(client()?, key, &refs);
         Err(format!("got {got}, want {want} (evaluation: {eval:?})"))
     }
+}
+
+/// One read: `enabled`, or a typed `get` with the caller's default (or
+/// null) when there is no value. A duration reads as its milliseconds.
+fn read(case: &Value, function: &str, key: &str, tiers: &[&Contexts]) -> Result<Value, String> {
+    let eval = evaluate(client()?, key, tiers);
+    if function == "enabled" {
+        return Ok(Value::Bool(matches!(
+            &eval,
+            Evaluation::Match(m) if m.value == RawValue::Bool(true)
+        )));
+    }
+    let ty = case["type"].as_str().unwrap_or_default();
+    let ty = if ty.is_empty() {
+        infer_type(&case["expected"]["value"])?
+    } else {
+        ty
+    };
+    Ok(match typed_read(&eval, ty)? {
+        Some(v) => v,
+        None => case["input"].get("default").cloned().unwrap_or(Value::Null),
+    })
 }
 
 /// go.ts `goGetterFor` with no `type`: pick the getter from the value.
@@ -199,8 +291,10 @@ fn infer_type(v: &Value) -> Result<&'static str, String> {
 
 /// A stand-in for the typed getters of milestone 4, per the contract in
 /// `tests/eval/get.yaml`: no string coercion, int to double always, double
-/// to int only when whole and within +/-(2^53-1). `None` is "no value"
-/// (missing key, no match, wrong type), where the caller's default applies.
+/// to int only when whole and within +/-(2^53-1), a duration only from a
+/// valid stored or ENV_VAR duration. `None` is "no value" (missing key, no
+/// match, wrong type, unset or uncoercible ENV_VAR), where the caller's
+/// default applies.
 fn typed_read(eval: &Evaluation, ty: &str) -> Result<Option<Value>, String> {
     let Evaluation::Match(m) = eval else {
         return Ok(None);
@@ -221,11 +315,12 @@ fn typed_read(eval: &Evaluation, ty: &str) -> Result<Option<Value>, String> {
         ("BOOLEAN" | "BOOL", RawValue::Bool(b)) => Some((*b).into()),
         ("STRING_LIST", RawValue::StringList(l)) => Some(l.clone().into()),
         ("JSON", RawValue::Json(v)) if m.value_type == "json" => Some(v.clone()),
+        // A malformed duration is a getter error: the default applies.
+        ("DURATION", RawValue::String(s)) if m.value_type == "duration" => {
+            parse_duration(s).map(|d| Value::from(d.as_millis() as u64))
+        }
         (_, RawValue::Unresolved) => {
-            return Err(format!(
-                "a {} value is not resolved until milestone 3b",
-                m.value_type
-            ));
+            return Err(format!("a {} value did not resolve", m.value_type));
         }
         (_, RawValue::Unparsed(_)) => {
             return Err("a malformed stored value is a getter error (milestone 4)".into());

@@ -623,3 +623,360 @@ fn json_eq(a: &serde_json::Value, b: &serde_json::Value) -> bool {
         _ => a == b,
     }
 }
+
+// --- Segments and weighted values (milestone 3b): ports of the segment and
+// weighted cases of `evaluator_test.go` and of `segment_cycle_test.go`. ---
+
+type Store = std::collections::HashMap<Box<str>, std::sync::Arc<Compiled>>;
+
+fn store(configs: impl IntoIterator<Item = Compiled>) -> Store {
+    configs
+        .into_iter()
+        .map(|c| (c.key.clone(), std::sync::Arc::new(c)))
+        .collect()
+}
+
+fn compiled(doc: serde_json::Value) -> Compiled {
+    Compiled::new(serde_json::from_value(doc).unwrap(), "")
+}
+
+/// A config of `config_type` whose first rule (value true) has `criteria`,
+/// with an `ALWAYS_TRUE` fallback (value false).
+fn bool_config(key: &str, config_type: &str, criteria: serde_json::Value) -> Compiled {
+    compiled(serde_json::json!({
+        "key": key, "type": config_type, "valueType": "bool",
+        "default": {"rules": [
+            {"criteria": criteria, "value": {"type": "bool", "value": true}},
+            {"criteria": [{"operator": "ALWAYS_TRUE"}], "value": {"type": "bool", "value": false}}
+        ]}
+    }))
+}
+
+fn in_seg(operator: &str, segment: &str) -> serde_json::Value {
+    serde_json::json!({"operator": operator, "valueToMatch": {"type": "string", "value": segment}})
+}
+
+/// Go `segRef`: a segment whose only matching rule is `IN_SEG <reference>`.
+fn seg_ref(key: &str, reference: &str) -> Compiled {
+    bool_config(
+        key,
+        "segment",
+        serde_json::json!([in_seg("IN_SEG", reference)]),
+    )
+}
+
+fn eval_in<'a>(cfg: &'a Compiled, s: &Store, tiers: &[&Contexts]) -> Option<EvalMatch<'a>> {
+    cfg.evaluate_in(tiers, s)
+}
+
+#[test]
+fn segment_in_seg() {
+    let s = store([workspace_config(include_str!("testdata/segway.json"), "")]);
+    let flag = bool_config(
+        "test-seg-flag",
+        "feature_flag",
+        serde_json::json!([{"propertyName": "segway", "operator": "IN_SEG",
+            "valueToMatch": {"type": "string", "value": "segway"}}]),
+    );
+    let member = ctx("user", [("email", "foo@bar.com")]);
+    assert!(bool_of(eval_in(&flag, &s, &[&member])));
+    let other = ctx("user", [("email", "other@example.com")]);
+    // segway's second rule is a PROP_BEFORE on the current time, in the
+    // past now, so a non-member falls through to the flag's false.
+    assert!(!bool_of(eval_in(&flag, &s, &[&other])));
+}
+
+#[test]
+fn segment_not_in_seg() {
+    let segment = bool_config(
+        "beta-users",
+        "segment",
+        serde_json::json!([{"propertyName": "user.email", "operator": "PROP_IS_ONE_OF",
+            "valueToMatch": {"type": "string_list", "value": ["beta@example.com"]}}]),
+    );
+    let flag = bool_config(
+        "show-banner",
+        "feature_flag",
+        serde_json::json!([in_seg("NOT_IN_SEG", "beta-users")]),
+    );
+    let s = store([segment]);
+    assert!(!bool_of(eval_in(
+        &flag,
+        &s,
+        &[&ctx("user", [("email", "beta@example.com")])]
+    )));
+    assert!(bool_of(eval_in(
+        &flag,
+        &s,
+        &[&ctx("user", [("email", "regular@example.com")])]
+    )));
+}
+
+#[test]
+fn missing_segment_is_not_a_member() {
+    let s = store([]);
+    let in_flag = bool_config(
+        "f",
+        "feature_flag",
+        serde_json::json!([in_seg("IN_SEG", "nope")]),
+    );
+    let not_in = bool_config(
+        "g",
+        "feature_flag",
+        serde_json::json!([in_seg("NOT_IN_SEG", "nope")]),
+    );
+    assert!(!bool_of(eval_in(&in_flag, &s, &[])));
+    assert!(bool_of(eval_in(&not_in, &s, &[])));
+}
+
+/// A segment reads its default rules only (Go evaluates it with an empty
+/// environment), even when it carries an environment block.
+#[test]
+fn segment_ignores_its_environment_rules() {
+    let segment = Compiled::new(
+        serde_json::from_value(serde_json::json!({
+            "key": "seg", "type": "segment", "valueType": "bool",
+            "default": {"rules": [{"criteria": [{"operator": "ALWAYS_TRUE"}],
+                "value": {"type": "bool", "value": false}}]},
+            "environment": {"id": "Production", "rules": [{"criteria": [{"operator": "ALWAYS_TRUE"}],
+                "value": {"type": "bool", "value": true}}]}
+        }))
+        .unwrap(),
+        "Production",
+    );
+    let flag = bool_config(
+        "f",
+        "feature_flag",
+        serde_json::json!([in_seg("IN_SEG", "seg")]),
+    );
+    let s = store([segment]);
+    assert!(!bool_of(eval_in(&flag, &s, &[])));
+}
+
+/// `TestEvaluateConfig_SegmentCycleDoesNotCrash`: a cycle reads as a
+/// missing segment instead of overflowing the stack.
+#[test]
+fn segment_cycle_does_not_crash() {
+    let cases: [(&str, Vec<Compiled>); 3] = [
+        ("self-reference", vec![seg_ref("seg-a", "seg-a")]),
+        (
+            "two-cycle",
+            vec![seg_ref("seg-a", "seg-b"), seg_ref("seg-b", "seg-a")],
+        ),
+        (
+            "three-cycle",
+            vec![
+                seg_ref("seg-a", "seg-b"),
+                seg_ref("seg-b", "seg-c"),
+                seg_ref("seg-c", "seg-a"),
+            ],
+        ),
+    ];
+    for (name, segs) in cases {
+        let s = store(segs);
+        let flag = bool_config(
+            "flag",
+            "feature_flag",
+            serde_json::json!([in_seg("IN_SEG", "seg-a")]),
+        );
+        assert!(
+            !bool_of(eval_in(&flag, &s, &[])),
+            "{name}: cyclic segment matched"
+        );
+        let seg_a = std::sync::Arc::clone(&s["seg-a"]);
+        assert!(
+            !bool_of(eval_in(&seg_a, &s, &[])),
+            "{name}: direct evaluation"
+        );
+    }
+}
+
+/// `TestEvaluateConfig_SegmentDiamondStillResolves`: the guard tracks the
+/// current path, not every key seen.
+#[test]
+fn segment_diamond_still_resolves() {
+    let leaf = compiled(serde_json::json!({
+        "key": "seg-c", "type": "segment", "valueType": "bool",
+        "default": {"rules": [{"criteria": [{"operator": "ALWAYS_TRUE"}],
+            "value": {"type": "bool", "value": true}}]}
+    }));
+    let s = store([leaf, seg_ref("seg-a", "seg-c"), seg_ref("seg-b", "seg-c")]);
+    let flag = bool_config(
+        "flag",
+        "feature_flag",
+        serde_json::json!([in_seg("IN_SEG", "seg-a"), in_seg("IN_SEG", "seg-b")]),
+    );
+    assert!(bool_of(eval_in(&flag, &s, &[])));
+}
+
+/// A segment whose matched value is not a bool reads as a non-member that
+/// was found (Go `BoolValue`), so `NOT_IN_SEG` is true; a JSON `true`
+/// counts as a bool, as Go decodes it.
+#[test]
+fn segment_value_reads_as_go_bool() {
+    let seg = |key: &str, value: serde_json::Value| {
+        compiled(serde_json::json!({
+            "key": key, "type": "segment", "valueType": "bool",
+            "default": {"rules": [{"criteria": [{"operator": "ALWAYS_TRUE"}], "value": value}]}
+        }))
+    };
+    let s = store([
+        seg(
+            "str",
+            serde_json::json!({"type": "string", "value": "true"}),
+        ),
+        seg("json", serde_json::json!({"type": "json", "value": true})),
+    ]);
+    for (segment, member) in [("str", false), ("json", true)] {
+        let f = bool_config(
+            "f",
+            "feature_flag",
+            serde_json::json!([in_seg("IN_SEG", segment)]),
+        );
+        assert_eq!(bool_of(eval_in(&f, &s, &[])), member, "{segment}");
+    }
+}
+
+fn weighted_string(m: Option<EvalMatch<'_>>) -> (String, Option<usize>) {
+    let m = m.expect("a match");
+    assert_eq!(m.reason, EvalReason::Split);
+    (string_of(Some(m)), m.weighted_index)
+}
+
+#[test]
+fn weighted_values_deterministic() {
+    let cfg = workspace_config(include_str!("testdata/exp-example.json"), "Production");
+    let s = store([]);
+    let user = ctx("user", [("key", "user-123")]);
+    let a = weighted_string(eval_in(&cfg, &s, &[&user]));
+    let b = weighted_string(eval_in(&cfg, &s, &[&user]));
+    assert_eq!(a, b);
+    assert!(a.1.is_some());
+}
+
+#[test]
+fn weighted_values_default_fallback() {
+    let cfg = workspace_config(include_str!("testdata/exp-example.json"), "");
+    let m = eval_in(&cfg, &store([]), &[]).unwrap();
+    assert_eq!(m.reason, EvalReason::Static);
+    assert_eq!(m.weighted_index, None);
+    assert_eq!(string_of(Some(m)), "control");
+}
+
+#[test]
+fn weighted_values_different_users() {
+    let cfg = workspace_config(include_str!("testdata/exp-example.json"), "Production");
+    let s = store([]);
+    let mut counts = std::collections::HashMap::new();
+    for i in 0..300 {
+        let user = ctx("user", [("key", ContextValue::Int(i))]);
+        *counts
+            .entry(weighted_string(eval_in(&cfg, &s, &[&user])).0)
+            .or_insert(0) += 1;
+    }
+    for arm in ["control", "arm-1", "arm-2"] {
+        assert!(
+            counts.get(arm).copied().unwrap_or(0) >= 50,
+            "{arm}: {counts:?}"
+        );
+    }
+}
+
+#[test]
+fn weighted_values_bool() {
+    let cfg = workspace_config(include_str!("testdata/a-new-flag.json"), "Production");
+    let s = store([]);
+    let (mut t, mut f) = (0, 0);
+    for i in 0..1000 {
+        let user = ctx("user", [("key", ContextValue::Int(i))]);
+        if bool_of(eval_in(&cfg, &s, &[&user])) {
+            t += 1;
+        } else {
+            f += 1;
+        }
+    }
+    assert!(f >= 400, "false {f}");
+    assert!(t >= 200, "true {t}");
+}
+
+/// A missing hash property is reported with the property name, for the
+/// once-per-key WARN and telemetry (Go `MissingHashProperty`).
+#[test]
+fn weighted_reports_missing_hash_property() {
+    let cfg = compiled(serde_json::json!({
+        "key": "w", "type": "feature_flag", "valueType": "int",
+        "default": {"rules": [{"criteria": [{"operator": "ALWAYS_TRUE"}], "value": {
+            "type": "weighted_values", "value": {"hashByPropertyName": "user.tracking_id",
+                "weightedValues": [
+                    {"weight": 1, "value": {"type": "int", "value": 1}},
+                    {"weight": 1, "value": {"type": "int", "value": 2}}]}}}]}
+    }));
+    let s = store([]);
+    let m = eval_in(&cfg, &s, &[]).unwrap();
+    assert_eq!(m.missing_hash_property, Some("user.tracking_id"));
+    let present = ctx("user", [("tracking_id", "abc")]);
+    assert_eq!(
+        eval_in(&cfg, &s, &[&present])
+            .unwrap()
+            .missing_hash_property,
+        None
+    );
+}
+
+/// An empty weighted list leaves the weighted value unresolved, as Go does.
+#[test]
+fn empty_weighted_list_stays_unresolved() {
+    let cfg = compiled(serde_json::json!({
+        "key": "w", "type": "feature_flag", "valueType": "int",
+        "default": {"rules": [{"criteria": [{"operator": "ALWAYS_TRUE"}], "value": {
+            "type": "weighted_values", "value": {"hashByPropertyName": "user.id", "weightedValues": []}}}]}
+    }));
+    let m = eval_in(&cfg, &store([]), &[]).unwrap();
+    assert_eq!(m.weighted_index, None);
+    assert_ne!(m.reason, EvalReason::Split);
+    assert!(matches!(m.value.data, Some(ValueData::WeightedValues(_))));
+}
+
+/// A chain `flag -> seg-1 -> ... -> seg-n` whose last segment matches
+/// everyone.
+fn segment_chain(n: usize) -> (Compiled, Store) {
+    let mut segs: Vec<Compiled> = (1..n)
+        .map(|i| seg_ref(&format!("seg-{i}"), &format!("seg-{}", i + 1)))
+        .collect();
+    segs.push(compiled(serde_json::json!({
+        "key": format!("seg-{n}"), "type": "segment", "valueType": "bool",
+        "default": {"rules": [{"criteria": [{"operator": "ALWAYS_TRUE"}],
+            "value": {"type": "bool", "value": true}}]}
+    })));
+    let flag = bool_config(
+        "flag",
+        "feature_flag",
+        serde_json::json!([in_seg("IN_SEG", "seg-1")]),
+    );
+    (flag, store(segs))
+}
+
+/// A chain up to `MAX_SEGMENT_DEPTH` segments deep resolves; one link
+/// more reads as a missing segment, like a cycle. Rust threads have a
+/// fixed stack, so an unbounded chain would abort the process where Go's
+/// growable stack only slows down.
+#[test]
+fn segment_chain_depth_is_capped() {
+    let (flag, s) = segment_chain(MAX_SEGMENT_DEPTH);
+    assert!(bool_of(eval_in(&flag, &s, &[])), "chain at the cap");
+    let (flag, s) = segment_chain(MAX_SEGMENT_DEPTH + 1);
+    assert!(!bool_of(eval_in(&flag, &s, &[])), "chain past the cap");
+}
+
+/// A very long acyclic chain does not overflow a small thread stack.
+#[test]
+fn segment_long_chain_does_not_overflow_stack() {
+    let (flag, s) = segment_chain(20_000);
+    let member = std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(move || bool_of(eval_in(&flag, &s, &[])))
+        .unwrap()
+        .join()
+        .unwrap();
+    assert!(!member);
+}

@@ -17,3 +17,9 @@ follows [Semantic Versioning](https://semver.org/).
   datadir, and `BuildError::Datadir` when the workspace does not load.
   `Client::config_install_count` and `Client::held_generation` report installs.
   No evaluation yet.
+- Evaluation of segments (`IN_SEG` / `NOT_IN_SEG`, with reference-cycle
+  detection), weighted values (MurmurHash3 bucketing as sdk-go) and
+  ENV_VAR-provided values coerced to the config's type with Go's parsing rules;
+  the Quonfig ISO 8601 duration grammar. `ClientBuilder::env_lookup` sets how
+  ENV_VAR values are read (default: the process environment). Typed getters
+  come next.
