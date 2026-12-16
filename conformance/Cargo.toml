@@ -10,7 +10,7 @@ description = "Runs the integration-test-data suites against the quonfig crate (
 [dependencies]
 quonfig = { path = "..", features = ["test-hooks"] }
 serde = { version = "1.0.228", features = ["derive"] }
-serde_json = "1.0.145"
+serde_json = { version = "1.0.145", features = ["raw_value"] }
 serde_norway = "0.9.42"
 # qf1 test keys derived from ITD labels (same crates as the SDK, plan section 4).
 sha2 = "0.10.9"
@@ -30,3 +30,10 @@ unsafe_code = "deny"
 
 [lints.clippy]
 disallowed_methods = "deny"
+
+[features]
+# CI only (plan section 8, serde_json feature unification): another crate in
+# a customer's build can turn these serde_json features on, and Cargo unifies
+# them into the SDK. The conformance suite and golden corpus run a second
+# time with both on.
+serde-json-unified = ["serde_json/arbitrary_precision", "serde_json/preserve_order"]

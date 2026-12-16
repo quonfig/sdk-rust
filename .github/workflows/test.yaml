@@ -68,9 +68,21 @@ jobs:
         working-directory: sdk-rust
         run: cargo clippy --locked -p quonfig --all-targets -- -D warnings
 
+      # Unit, conformance (ITD eval suites) and the golden corpus replay
+      # (corpus/golden-v1: zero differences plus the pinned stream hash).
+      # Not --all-features: that would also turn on the conformance crate's
+      # serde-json-unified feature, which the next step runs on its own.
       - name: Test
         working-directory: sdk-rust
-        run: cargo test --locked --workspace --all-features
+        run: cargo test --locked --workspace --features quonfig/test-hooks
+
+      # Plan section 8: another crate in a customer's build can turn on
+      # serde_json's arbitrary_precision and preserve_order, and Cargo
+      # unifies them into the SDK. The conformance suite and the golden
+      # corpus must pass with both on.
+      - name: Test (serde_json arbitrary_precision + preserve_order)
+        working-directory: sdk-rust
+        run: cargo test --locked -p quonfig-conformance --features serde-json-unified
 
       - name: Test (default features)
         working-directory: sdk-rust
