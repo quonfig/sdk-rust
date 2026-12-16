@@ -1,0 +1,61 @@
+[package]
+name = "quonfig"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+description = "Quonfig SDK for Rust: feature flags, live config and dynamic log levels"
+repository = "https://github.com/quonfig/sdk-rust"
+homepage = "https://quonfig.com"
+documentation = "https://docs.rs/quonfig"
+readme = "README.md"
+keywords = ["feature-flags", "config", "feature-toggles", "remote-config"]
+categories = ["config", "development-tools"]
+include = ["src/**", "Cargo.toml", "README.md", "LICENSE", "CHANGELOG.md"]
+
+[workspace]
+members = ["conformance"]
+resolver = "3"
+
+[features]
+default = []
+# Hidden test seams (clock control, wait hook, bootstrap env map). Not part of
+# the semver promise; the analogue of sdk-go's unexported with* options.
+test-hooks = ["tokio/test-util"]
+
+# Runtime dependencies: the approved list in the plan, section 4 (D1).
+[dependencies]
+tokio = { version = "1.48", default-features = false, features = ["rt", "time", "sync", "macros", "net"] }
+reqwest = { version = "0.13.1", default-features = false, features = ["stream", "http2", "rustls-no-provider"] }
+rustls = { version = "0.23.35", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-platform-verifier = "0.7.1"
+futures-util = { version = "0.3.31", default-features = false, features = ["std"] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = { version = "1.0.145", features = ["float_roundtrip", "raw_value"] }
+arc-swap = "1.7.1"
+regex = "1.12.2"
+log = "0.4.28"
+thiserror = "2.0.17"
+fastrand = "2.3.0"
+x25519-dalek = { version = "2.0.1", features = ["static_secrets", "zeroize"] }
+hkdf = "0.12.4"
+sha2 = "0.10.9"
+aes-gcm = "0.10.3"
+base64 = "0.22.1"
+md-5 = "0.10.6"
+zeroize = "1.8.2"
+
+[dev-dependencies]
+futures = { version = "0.3.31", default-features = false, features = ["std", "executor"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+# Every lock goes through crate::sync::lock (plan section 6.8). The ban lives
+# in clippy.toml as disallowed-methods.
+disallowed_methods = "deny"
+
+[package.metadata.docs.rs]
+all-features = false
