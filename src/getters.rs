@@ -19,12 +19,12 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use crate::client::{Client, Shared};
-use crate::config::{StoredValue, ValueData, ValueType as Wire};
+use crate::config::{ConfigType, StoredValue, ValueData, ValueType as Wire};
 use crate::context::Contexts;
 use crate::details::{EvalError, EvaluationDetails, LogLevel, Reason, Value, ValueType};
 use crate::duration::parse_iso8601_duration;
 use crate::eval::{Compiled, EvalMatch, EvalReason};
-use crate::resolve::{ResolveError, ResolveErrorKind, resolve_value};
+use crate::resolve::{ResolveError, ResolveErrorKind, resolve_secret, resolve_value};
 
 /// The largest integer a double holds exactly (2^53-1).
 const MAX_SAFE_INT: f64 = 9_007_199_254_740_991.0;
@@ -59,6 +59,11 @@ impl ResolveError {
             },
             ResolveErrorKind::UnableToCoerce => EvalError::UnableToCoerce {
                 key: key.to_owned(),
+                detail: self.message,
+            },
+            ResolveErrorKind::UnableToDecrypt(class) => EvalError::UnableToDecrypt {
+                key: key.to_owned(),
+                class,
                 detail: self.message,
             },
         }
@@ -121,7 +126,11 @@ impl Client {
         if let Some(prop) = m.missing_hash_property {
             shared.warn_hash_property_missing(key, prop);
         }
-        let value = resolve_value(m.value, &cfg.key, &cfg.value_type, &*shared.env_lookup);
+        let value = if cfg.config_type == ConfigType::Secret {
+            resolve_secret(m.value, &cfg.key, &shared.secrets)
+        } else {
+            resolve_value(m.value, &cfg.key, &cfg.value_type, &*shared.env_lookup)
+        };
         f(Outcome::Matched {
             cfg,
             m,

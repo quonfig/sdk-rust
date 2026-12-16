@@ -35,3 +35,9 @@ follows [Semantic Versioning](https://semver.org/).
 - `ClientBuilder::on_config_update` runs on a `quonfig-callbacks` thread, in
   install order; the callback may call getters or `close()`. `Client::close`,
   `Client::is_ready`, and `Client::downgrade` / `WeakClient`.
+- qf1 secrets: a `secret` config (a `secrets/` document or a type `secret`
+  delivery entry) is decrypted on every read (X25519, HKDF-SHA256,
+  AES-256-GCM) with the keyset its value names, read through `env_lookup`.
+  A failure fails only that read with `EvalError::UnableToDecrypt` and its
+  `Qf1ErrorClass`; messages never hold key material, the stored value or the
+  plaintext.

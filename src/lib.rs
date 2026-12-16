@@ -1,8 +1,9 @@
 //! Quonfig SDK for Rust: feature flags, live config and dynamic log levels.
 //!
 //! This crate is under construction. So far a [`Client`] can load a local
-//! workspace (datadir mode) and evaluate it through the typed getters;
-//! delivery, secrets and telemetry come in later milestones of the Quonfig
+//! workspace (datadir mode) and evaluate it through the typed getters,
+//! decrypting qf1 secrets on read; delivery and telemetry come in later
+//! milestones of the Quonfig
 //! project plan `plans/2026-12-15-sdk-rust.md`.
 
 // Internal building blocks for the client. Some are wired up by later
@@ -30,6 +31,7 @@ mod gofmt;
 mod goparse;
 #[allow(dead_code)]
 mod jsonde;
+mod qf1;
 #[allow(dead_code)]
 mod resolve;
 #[allow(dead_code)]
@@ -48,6 +50,7 @@ pub use details::{
     ErrorCode, EvalError, EvaluationDetails, LogLevel, ParseLogLevelError, Reason, Value, ValueType,
 };
 pub use error::BuildError;
+pub use qf1::Qf1ErrorClass;
 
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
@@ -60,13 +63,8 @@ mod testlog;
 // The approved runtime dependencies (plan section 4, D1) are pinned in
 // milestone 1, ahead of the milestones that first use them. Remove each line
 // when its crate gains a real use.
-use aes_gcm as _;
-use base64 as _;
-use hkdf as _;
 use md5 as _;
 use reqwest as _;
-use sha2 as _;
-use x25519_dalek as _;
 
 /// The value of the `X-Quonfig-SDK-Version` header on every request
 /// (plan section 6.2).

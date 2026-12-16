@@ -144,6 +144,47 @@ struct CaseEnvGuard;
 
 impl CaseEnvGuard {
     fn set(env_vars: &Value) -> Result<Self, String> {
+        Self::set_with_keysets(env_vars, &Value::Null)
+    }
+
+    /// As [`Self::set`], plus the case's `keysets:` (ITD
+    /// `generators/src/shared/qf1.ts`): each keyset variable set to the
+    /// test keys its labels derive, joined with commas.
+    fn set_with_keysets(env_vars: &Value, keysets: &Value) -> Result<Self, String> {
+        let guard = Self::set_vars(env_vars)?;
+        if keysets.is_null() {
+            return Ok(guard);
+        }
+        let map = keysets.as_object().ok_or("keysets is not a map")?;
+        let mut derived = Vec::new();
+        for (name, labels) in map {
+            let labels = labels
+                .as_array()
+                .filter(|l| !l.is_empty())
+                .ok_or_else(|| format!("keysets.{name} is not a non-empty list"))?;
+            let mut entries = Vec::with_capacity(labels.len());
+            for label in labels {
+                let label = label
+                    .as_str()
+                    .ok_or_else(|| format!("keysets.{name} holds a non-string label"))?;
+                entries.push(qf1_test_key_entry(label));
+            }
+            derived.push((name.clone(), entries.join(",")));
+        }
+        CASE_ENV.with(|env| {
+            let mut env = env.borrow_mut();
+            for (name, value) in derived {
+                if env.contains_key(&name) {
+                    return Err(format!("keysets: {name} is also set in env_vars"));
+                }
+                env.insert(name, value);
+            }
+            Ok(())
+        })?;
+        Ok(guard)
+    }
+
+    fn set_vars(env_vars: &Value) -> Result<Self, String> {
         let mut vars = HashMap::new();
         if let Some(map) = env_vars.as_object() {
             for (k, v) in map {
@@ -168,6 +209,20 @@ impl Drop for CaseEnvGuard {
     fn drop(&mut self) {
         CASE_ENV.with(|env| env.borrow_mut().clear());
     }
+}
+
+/// The private key entry for an ITD test-key label (ITD
+/// `generators/src/shared/qf1.ts` `qf1TestKeyEntry`): `qf1-priv-` and the
+/// unpadded base64url of SHA-256 of the label under a fixed prefix. These
+/// are public test keys; none is written into this repo.
+pub fn qf1_test_key_entry(label: &str) -> String {
+    use base64::Engine as _;
+    use sha2::Digest as _;
+    let private = sha2::Sha256::digest(format!("qf1 test vector private key: {label}").as_bytes());
+    format!(
+        "qf1-priv-{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(private)
+    )
 }
 
 /// The ITD workspace every eval case reads.
@@ -251,9 +306,6 @@ pub fn run_case(case: &Value) -> Result<(), String> {
             return Err(format!("client_override {k:?} is not supported"));
         }
     }
-    if case.get("keysets").is_some() {
-        return Err("qf1 keysets need secrets (milestone 5)".into());
-    }
     if case.get("envelope").is_some() {
         return Err("a delivery envelope needs delivery mode (milestone 8)".into());
     }
@@ -264,7 +316,7 @@ pub fn run_case(case: &Value) -> Result<(), String> {
         return Err(format!("function {function:?} is not supported yet"));
     }
 
-    let _env = CaseEnvGuard::set(&case["env_vars"])?;
+    let _env = CaseEnvGuard::set_with_keysets(&case["env_vars"], &case["keysets"])?;
     let input = &case["input"];
     let key = input["key"]
         .as_str()
@@ -370,6 +422,7 @@ fn check_error(e: &EvalError, err_key: &str, expected: &Value) -> Result<(), Str
         "missing_env_var" => matches!(e, EvalError::MissingEnvVar { .. }),
         "unable_to_coerce_env_var" => matches!(e, EvalError::UnableToCoerce { .. }),
         "type_mismatch" => matches!(e, EvalError::TypeMismatch { .. }),
+        "unable_to_decrypt" => matches!(e, EvalError::UnableToDecrypt { .. }),
         other => return Err(format!("no Rust mapping for expected.error {other:?}")),
     };
     if !kind_ok {
