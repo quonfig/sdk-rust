@@ -21,7 +21,7 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 /// `QUONFIG_BACKEND_SDK_KEY`, `QUONFIG_DEV_CONTEXT` and `HOME`. A variable
 /// missing from the map is unset.
 #[derive(Clone, Debug, Default)]
-pub struct BootstrapEnv(#[allow(dead_code)] pub(crate) crate::env::BootstrapEnv); // read by the client builder from milestone 2
+pub struct BootstrapEnv(pub(crate) crate::env::BootstrapEnv);
 
 impl BootstrapEnv {
     /// A bootstrap environment that holds exactly `vars`.
