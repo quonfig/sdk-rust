@@ -238,14 +238,50 @@ fn deliveries_run_in_install_order_on_the_callback_thread() {
 
 #[test]
 fn close_is_idempotent_and_joins_the_callback_thread() {
-    let (_d, client, _calls) = reentrancy_client(|_| {});
-    let before = crate::runtime::live_sdk_threads();
-    assert!(before >= 1);
+    // The callback thread owns the only other clone of `sentinel`; it is
+    // dropped when the thread's closure returns.
+    let sentinel = Arc::new(());
+    let held = Arc::clone(&sentinel);
+    let (_d, client, _calls) = reentrancy_client(move |_| {
+        let _ = &held;
+    });
+    assert_eq!(Arc::strong_count(&sentinel), 2);
     client.close();
+    assert!(crate::sync::lock(&client.handle.callback_thread).is_none());
+    assert_eq!(
+        Arc::strong_count(&sentinel),
+        1,
+        "close() returned before the callback thread finished"
+    );
     client.close();
     // Installs after close no longer deliver.
     client.install_and_deliver(envelope(2, true));
     assert_eq!(counts(&client).0, 1);
+}
+
+/// A close() from inside the callback only signals; a later close() from
+/// the application must still wait for the running delivery to finish.
+#[test]
+fn close_after_a_close_from_the_callback_still_joins() {
+    let closed_inside = Arc::new(AtomicBool::new(false));
+    let finished = Arc::new(AtomicBool::new(false));
+    let (ci, fin) = (Arc::clone(&closed_inside), Arc::clone(&finished));
+    let (_d, client, _calls) = reentrancy_client(move |c| {
+        c.close();
+        ci.store(true, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(300));
+        fin.store(true, Ordering::SeqCst);
+    });
+    let c = client.clone();
+    std::thread::spawn(move || c.install_and_deliver(envelope(2, true)));
+    assert!(poll_true(|| closed_inside.load(Ordering::SeqCst)));
+    let c = client.clone();
+    run_bounded("close", move || c.close());
+    assert!(
+        finished.load(Ordering::SeqCst),
+        "close() returned while a delivery was still running"
+    );
+    assert!(crate::sync::lock(&client.handle.callback_thread).is_none());
 }
 
 #[test]

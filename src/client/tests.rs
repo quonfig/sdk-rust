@@ -227,6 +227,35 @@ fn no_key_and_no_datadir_is_a_config_error() {
     assert!(msg.contains("datadir"), "{msg}");
 }
 
+/// Plan 5.1: a config error returns before any I/O, so a broken dev-context
+/// tokens file is never read (and never WARNs) for a builder that fails.
+#[test]
+fn config_errors_return_before_reading_the_tokens_file() {
+    let home = crate::workspace::tests::TempDir::new();
+    let name =
+        crate::dev_context::token_filename(&crate::dev_context::api_urls_for_domain("quonfig.com"));
+    std::fs::create_dir_all(home.path().join(".quonfig")).unwrap();
+    std::fs::write(home.path().join(".quonfig").join(name), "not json").unwrap();
+    let home_str = home.path().to_str().unwrap().to_owned();
+
+    let (r, lines) = testlog::capture(|| {
+        builder_with_env(&[("HOME", &home_str)])
+            .quonfig_user_context(true)
+            .build()
+    });
+    config_err(r);
+    assert!(lines.is_empty(), "no-key-no-datadir logged: {lines:?}");
+
+    let (r, lines) = testlog::capture(|| {
+        builder_with_env(&[("HOME", &home_str)])
+            .quonfig_user_context(true)
+            .sdk_key("sdk-key")
+            .build()
+    });
+    config_err(r);
+    assert!(lines.is_empty(), "delivery-mode error logged: {lines:?}");
+}
+
 #[test]
 fn datadir_with_an_sdk_key_still_loads_from_disk() {
     let dir = write_workspace(&[("feature-flags/flag.json", FLAG_PROD_STAGING)]);

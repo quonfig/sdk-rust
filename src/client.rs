@@ -177,18 +177,21 @@ pub(crate) struct Handle {
 impl Handle {
     /// Stops the client. Idempotent. Joins the callback thread after it
     /// has run every queued delivery, unless called from an SDK thread
-    /// (from inside a callback), which only signals.
+    /// (from inside a callback), which only signals. A close() from the
+    /// application still joins after a callback has already closed.
     fn close(&self) {
-        if self.closed.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        if let Some(cb) = &self.shared.callbacks {
-            cb.stop();
+        if !self.closed.swap(true, Ordering::AcqRel) {
+            if let Some(cb) = &self.shared.callbacks {
+                cb.stop();
+            }
         }
         if on_sdk_thread() {
             return;
         }
-        if let Some(t) = lock(&self.callback_thread).take() {
+        // Take the handle before joining so the lock is not held across
+        // the join; a concurrent close() then finds None and returns.
+        let thread = lock(&self.callback_thread).take();
+        if let Some(t) = thread {
             let _ = t.join();
         }
     }
@@ -483,21 +486,8 @@ impl ClientBuilder {
         let environment = self.environment.or_else(|| from_env("QUONFIG_ENVIRONMENT"));
         let sdk_key = self.sdk_key.or_else(|| from_env("QUONFIG_BACKEND_SDK_KEY"));
 
-        let mut shared = Shared::new(self.env_lookup.unwrap_or_else(process_env_lookup));
-        shared.logger_key = self.logger_key;
-        // The oldest tiers: dev context, then the global context over it.
-        let dev = if crate::dev_context::enabled(self.quonfig_user_context, env) {
-            let domain = from_env("QUONFIG_DOMAIN").unwrap_or_else(|| "quonfig.com".to_owned());
-            crate::dev_context::load(&crate::dev_context::api_urls_for_domain(&domain), env)
-        } else {
-            None
-        };
-        shared.base_context = match (dev, self.global_context) {
-            (Some(dev), Some(global)) => dev.merge(&global),
-            (Some(c), None) | (None, Some(c)) => c,
-            (None, None) => Contexts::new(),
-        };
-
+        // Both checks come before the dev-context read: no I/O for a
+        // builder that fails (plan 5.1).
         if self.datadir.is_none() && sdk_key.is_none() {
             // D6 (c): a construction error, as Node, Ruby, Java and .NET do.
             return Err(BuildError::Config(
@@ -511,6 +501,21 @@ impl ClientBuilder {
             return Err(BuildError::Config(
                 "delivery mode (an SDK key without a datadir) is not implemented yet".into(),
             ));
+        };
+
+        let mut shared = Shared::new(self.env_lookup.unwrap_or_else(process_env_lookup));
+        shared.logger_key = self.logger_key;
+        // The oldest tiers: dev context, then the global context over it.
+        let dev = if crate::dev_context::enabled(self.quonfig_user_context, env) {
+            let domain = from_env("QUONFIG_DOMAIN").unwrap_or_else(|| "quonfig.com".to_owned());
+            crate::dev_context::load(&crate::dev_context::api_urls_for_domain(&domain), env)
+        } else {
+            None
+        };
+        shared.base_context = match (dev, self.global_context) {
+            (Some(dev), Some(global)) => dev.merge(&global),
+            (Some(c), None) | (None, Some(c)) => c,
+            (None, None) => Contexts::new(),
         };
 
         let load = load_workspace_envelope(&datadir, environment.as_deref())

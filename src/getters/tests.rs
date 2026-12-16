@@ -328,6 +328,31 @@ fn details_parse_error_from_env_var_coercion_never_echoes_the_value() {
     assert_eq!(d.flag_metadata()["configId"], "3");
 }
 
+/// A `json` config holding JSON null: details report `Value::Json(null)`,
+/// as `get_json` does, not "no value".
+#[test]
+fn details_json_null_is_a_json_value() {
+    let (_d, c) = client_with(&[("j", doc("j", "json", r#"{"type":"json","value":null}"#))]);
+    assert_eq!(c.get_json("j", None), Ok(Some(serde_json::Value::Null)));
+    let d = c.evaluate_details("j", None);
+    assert_eq!(d.value(), Some(&Value::Json(serde_json::Value::Null)));
+    assert_eq!(d.reason(), Reason::Static);
+    assert_eq!(d.error_code(), None);
+}
+
+/// A matched value the evaluator leaves unresolved (a `provided` value with
+/// a source other than ENV_VAR) reports the evaluation reason and no error
+/// code, as Go's resolveDetail does; it has no `Value` form, so no value.
+#[test]
+fn details_unresolved_provided_value_has_no_error_code() {
+    let d = r#"{"id":"4","key":"u","type":"config","valueType":"string","default":{"rules":[{"criteria":[{"operator":"ALWAYS_TRUE"}],"value":{"type":"provided","value":{"source":"OTHER","lookup":"X"}}}]}}"#;
+    let (_d, c) = client_with(&[("u", d.to_owned())]);
+    let d = c.evaluate_details("u", None);
+    assert_eq!(d.error_code(), None, "{:?}", d.error_message());
+    assert_eq!(d.reason(), Reason::Static);
+    assert_eq!(d.value(), None);
+}
+
 #[test]
 fn error_codes_have_stable_strings() {
     assert_eq!(ErrorCode::FlagNotFound.as_str(), "FLAG_NOT_FOUND");

@@ -341,10 +341,25 @@ fn match_metadata(
 /// The resolved value as [`Value`]. A stored number or duration that does
 /// not parse cannot be a `Value`, so it is a [`EvalError::UnableToCoerce`]
 /// (PARSE_ERROR), the error the typed getters report for it.
+///
+/// A `json` value of JSON null is `Value::Json(Null)`, as in `json_of`. A
+/// matched value the evaluator left unresolved (a non-ENV_VAR `provided`
+/// value, an empty weighted distribution, a schema) has no `Value` form:
+/// it is `Ok(None)`, so details keep the evaluation reason with no error
+/// code, as Go's resolveDetail does.
 fn public_value(key: &str, v: &StoredValue) -> Result<Option<Value>, EvalError> {
     let Some(data) = &v.data else {
-        return Ok(None);
+        return Ok(match v.value_type {
+            Wire::Json => Some(Value::Json(serde_json::Value::Null)),
+            _ => None,
+        });
     };
+    if matches!(
+        data,
+        ValueData::Provided(_) | ValueData::WeightedValues(_) | ValueData::Schema(_)
+    ) {
+        return Ok(None);
+    }
     Ok(Some(match (&v.value_type, data) {
         (Wire::Int, _) => Value::Int(int_of(key, v)?),
         (Wire::Double, _) => Value::Double(float_of(key, v)?),
