@@ -20,6 +20,9 @@ pub struct StubStep {
     pub retry_after: Option<String>,
     /// Hold the request without answering until released or closed.
     pub hang: bool,
+    /// Announce a longer body than is sent, then close, so reading the
+    /// body fails after the status arrived.
+    pub truncate_body: bool,
 }
 
 impl StubStep {
@@ -29,6 +32,7 @@ impl StubStep {
             status,
             retry_after: None,
             hang: false,
+            truncate_body: false,
         }
     }
 
@@ -36,6 +40,15 @@ impl StubStep {
     pub fn retry_after(status: u16, value: &str) -> Self {
         Self {
             retry_after: Some(value.to_owned()),
+            ..Self::status(status)
+        }
+    }
+
+    /// Answer `status`, then fail the body read (the connection closes
+    /// before the announced length).
+    pub fn truncated(status: u16) -> Self {
+        Self {
+            truncate_body: true,
             ..Self::status(status)
         }
     }
@@ -247,7 +260,7 @@ fn serve(conn: &TcpStream, state: &(Mutex<State>, Condvar)) {
     let mut head = format!(
         "HTTP/1.1 {} Stub\r\nContent-Length: {}\r\nConnection: close\r\n",
         step.status,
-        body.len()
+        body.len() + if step.truncate_body { 1000 } else { 0 }
     );
     if let Some(ra) = &step.retry_after {
         head.push_str(&format!("Retry-After: {ra}\r\n"));

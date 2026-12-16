@@ -65,7 +65,7 @@ pub(crate) const DEFAULT_MAX_EXAMPLE_CONTEXTS_SEEN: usize = 100_000;
 pub(crate) const SHUTDOWN_FLUSH_DEADLINE: Duration = Duration::from_secs(5);
 /// Records waiting for the telemetry task (Go `queueCapacity`). A full
 /// queue drops the record.
-const QUEUE_CAPACITY: usize = 10_000;
+pub(crate) const QUEUE_CAPACITY: usize = 10_000;
 /// Contexts the dedupe remembers per window.
 const MAX_RECORDED_CONTEXTS: usize = 4096;
 
@@ -93,6 +93,9 @@ pub(crate) struct Options {
     pub(crate) log: Logger,
     /// The example rate limit's clock.
     pub(crate) example_now: Now,
+    /// Test seam: fail building the HTTP client.
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fail_http_client: bool,
 }
 
 impl std::fmt::Debug for Options {
@@ -124,6 +127,8 @@ impl Options {
             dedupe: true,
             log: Logger::default(),
             example_now: Arc::new(Instant::now),
+            #[cfg(feature = "test-hooks")]
+            fail_http_client: false,
         }
     }
 
@@ -243,7 +248,9 @@ impl Recorder {
 
     /// The telemetry task is about to drain the queue.
     pub(crate) fn clear_scheduled(&self) {
-        self.scheduled.store(false, Ordering::Release);
+        // A read-modify-write, so it reads (and synchronizes with) a
+        // getter's `swap(true)`: the drain then sees that getter's record.
+        self.scheduled.swap(false, Ordering::AcqRel);
     }
 
     fn off(&self) -> bool {

@@ -29,6 +29,11 @@ use super::{
 };
 use crate::config::ConfigType;
 
+/// The most records one drain moves, so the drain never holds the
+/// runtime thread while readers keep the queue full. The queue's capacity:
+/// a drain still takes everything queued when it starts.
+const DRAIN_BATCH: usize = super::QUEUE_CAPACITY;
+
 /// Where a command's answer goes: a blocking caller or an async one.
 #[derive(Debug)]
 pub(crate) enum Reply {
@@ -182,7 +187,14 @@ impl Worker {
             let (flush_at, flush_waiting) =
                 (self.next_flush_deadline(), !self.flush_waiters.is_empty());
             tokio::select! {
-                () = rec.notify.notified() => self.drain_queue(),
+                () = rec.notify.notified() => {
+                    if self.drain_queue() {
+                        // Readers outran this batch: come back for the rest
+                        // after the other branches and tasks had a turn.
+                        rec.notify.notify_one();
+                        tokio::task::yield_now().await;
+                    }
+                }
                 _ = ticker.tick() => self.tick().await,
                 r = async { (&mut self.post.as_mut().expect("guarded").1).await }, if self.post.is_some() => {
                     let (id, _) = self.post.take().expect("guarded");
@@ -236,13 +248,19 @@ impl Worker {
             .unwrap_or_else(Instant::now)
     }
 
-    /// Moves every queued record into the aggregators, publishes the
-    /// dedupe set, then marks the records settled (in that order, so a
-    /// reader that sees nothing pending also sees what they added).
-    fn drain_queue(&mut self) {
+    /// Moves up to [`DRAIN_BATCH`] queued records into the aggregators,
+    /// publishes the dedupe set, then marks the records settled (in that
+    /// order, so a reader that sees nothing pending also sees what they
+    /// added). Returns whether it stopped at the bound with records maybe
+    /// left: readers on other threads can refill the queue as fast as it
+    /// drains, and an unbounded loop would hold the runtime thread.
+    fn drain_queue(&mut self) -> bool {
         self.rec.clear_scheduled();
         let (mut items, mut contexts) = (0, 0);
-        while let Ok(item) = self.rx.try_recv() {
+        while items < DRAIN_BATCH {
+            let Ok(item) = self.rx.try_recv() else {
+                break;
+            };
             items += 1;
             if matches!(item, Item::Context { .. }) {
                 contexts += 1;
@@ -251,6 +269,7 @@ impl Worker {
         }
         self.publish_recorded();
         self.rec.settle_counts(items, contexts);
+        items == DRAIN_BATCH
     }
 
     fn process(&mut self, item: Item) {
@@ -322,6 +341,8 @@ impl Worker {
     /// an empty window. This is the only serialization: retained batches
     /// are resent as these exact bytes (P5).
     async fn serialize_window(&mut self) -> Option<Vec<u8>> {
+        // One bounded batch: records that arrive while it runs belong to
+        // the next window.
         self.drain_queue();
         // The flush clears the aggregators, so every context must be
         // recorded again: forget them first.
@@ -440,7 +461,8 @@ impl Worker {
                         .disabled
                         .store(true, std::sync::atomic::Ordering::Release);
                     // Discard what was collected for the dead endpoint.
-                    self.drain_queue();
+                    // Later records are refused by the disabled flag.
+                    while self.drain_queue() {}
                     self.summaries = None;
                     self.shapes = None;
                     self.examples = None;
@@ -512,7 +534,11 @@ impl Worker {
                     .to_owned();
                 let mut snippet = Vec::new();
                 let mut read = 0usize;
-                while let Some(chunk) = resp.chunk().await? {
+                // A body read that fails before the deadline still has
+                // the status: a 2xx was accepted (Go `post` returns the
+                // status unless the context ended). The deadline is the
+                // outer timeout, which turns into a failure.
+                while let Ok(Some(chunk)) = resp.chunk().await {
                     if snippet.len() < 1024 {
                         let take = (1024 - snippet.len()).min(chunk.len());
                         snippet.extend_from_slice(&chunk[..take]);

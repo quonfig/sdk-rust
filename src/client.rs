@@ -190,6 +190,10 @@ pub(crate) struct Handle {
 pub(crate) struct TelemetryTask {
     commands: tokio::sync::mpsc::UnboundedSender<Command>,
     runtime: Mutex<Option<SdkRuntime>>,
+    /// The answer to a close() asked for from an SDK thread, which could
+    /// not wait for it. A later close() from the application waits here
+    /// before it stops the runtime, so the final send is not cancelled.
+    pending_close: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     #[cfg(feature = "test-hooks")]
     pub(crate) diagnostics: crate::test_hooks::Diagnostics,
 }
@@ -208,6 +212,10 @@ impl TelemetryTask {
         rx: std::sync::mpsc::Receiver<crate::telemetry::Item>,
         runtime: RuntimeOptions,
     ) -> Result<Self, String> {
+        #[cfg(feature = "test-hooks")]
+        if opts.fail_http_client {
+            return Err("No CA certificates were loaded from the system".into());
+        }
         let http = crate::http::telemetry_client(opts.connect_timeout)?;
         let rt = SdkRuntime::start(runtime).map_err(|e| e.to_string())?;
         let (commands, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -225,6 +233,7 @@ impl TelemetryTask {
             #[cfg(feature = "test-hooks")]
             diagnostics,
             runtime: Mutex::new(Some(rt)),
+            pending_close: Mutex::new(None),
         })
     }
 
@@ -234,13 +243,28 @@ impl TelemetryTask {
         let (tx, rx) = std::sync::mpsc::channel();
         let sent = self.commands.send(Command::Close(Reply::Sync(tx))).is_ok();
         if on_sdk_thread() {
-            return; // the runtime stops when the last handle drops
+            // The runtime stops at a later close() or when the last handle
+            // drops; keep the answer for that close() to wait on.
+            if sent {
+                *lock(&self.pending_close) = Some(rx);
+            }
+            return;
         }
         if sent {
             let _ = rx.recv_timeout(TELEMETRY_REPLY_BOUND);
         }
         let rt = lock(&self.runtime).take();
         drop(rt); // joins the runtime thread
+    }
+
+    /// A close() from the application after an SDK thread asked for one:
+    /// let that final send finish (bounded), then stop the runtime.
+    fn finish_close(&self) {
+        let pending = lock(&self.pending_close).take();
+        if let Some(rx) = pending {
+            let _ = rx.recv_timeout(TELEMETRY_REPLY_BOUND);
+        }
+        drop(lock(&self.runtime).take());
     }
 
     async fn close_async(&self) {
@@ -284,8 +308,9 @@ impl Handle {
             if first {
                 t.close();
             } else if !on_sdk_thread() {
-                // An earlier close from a callback only asked; stop it now.
-                drop(lock(&t.runtime).take());
+                // An earlier close from a callback only asked; let its
+                // final send finish, then stop the runtime.
+                t.finish_close();
             }
         }
         if on_sdk_thread() {
@@ -535,6 +560,9 @@ pub(crate) struct TelemetryTestHooks {
     pub(crate) log: Option<crate::telemetry::transport::LogSink>,
     pub(crate) disable_context_dedupe: bool,
     pub(crate) example_now: Option<crate::telemetry::aggregators::Now>,
+    /// Fail building the telemetry HTTP client, as a host without CA
+    /// roots does.
+    pub(crate) fail_http_client: bool,
 }
 
 impl TelemetrySettings {
@@ -625,6 +653,7 @@ impl TelemetrySettings {
             if let Some(now) = h.example_now {
                 o.example_now = now;
             }
+            o.fail_http_client = h.fail_http_client;
         }
         Ok((o, rt))
     }
@@ -790,12 +819,20 @@ impl ClientBuilder {
         self
     }
 
+    // Not in plan 5.1 / D17 yet (pending sign-off): a test seam, not
+    // covered by semver, until it is approved as a public option.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     /// The most failed telemetry batches kept for a later resend. Default 5.
     pub fn telemetry_max_retained_batches(mut self, max: usize) -> Self {
         self.telemetry.max_retained_batches = Some(max);
         self
     }
 
+    // Not in plan 5.1 / D17 yet (pending sign-off): a test seam, not
+    // covered by semver, until it is approved as a public option.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     /// The most bytes of failed telemetry batches kept for a later resend.
     /// Default 2 MiB.
     pub fn telemetry_max_retained_bytes(mut self, max: usize) -> Self {
@@ -803,6 +840,10 @@ impl ClientBuilder {
         self
     }
 
+    // Not in plan 5.1 / D17 yet (pending sign-off): a test seam, not
+    // covered by semver, until it is approved as a public option.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     /// How long a failed telemetry batch is kept for resend before it is
     /// dropped. Default 5 minutes.
     pub fn telemetry_max_retained_age(mut self, max: Duration) -> Self {
@@ -932,11 +973,18 @@ impl ClientBuilder {
         if let Some((opts, rt)) = telemetry {
             let (recorder, rx) = Recorder::new(&opts);
             let recorder = Arc::new(recorder);
-            shared.telemetry = Some(Arc::clone(&recorder));
-            task = Some(
-                TelemetryTask::start(opts, recorder, rx, rt)
-                    .map_err(|e| BuildError::Config(format!("could not start telemetry: {e}")))?,
-            );
+            // Telemetry never fails the client (Go): a host without CA
+            // roots, say, loses telemetry, not flag evaluation.
+            match TelemetryTask::start(opts, Arc::clone(&recorder), rx, rt) {
+                Ok(t) => {
+                    shared.telemetry = Some(recorder);
+                    task = Some(t);
+                }
+                Err(e) => log::warn!(
+                    target: "quonfig",
+                    "quonfig: telemetry disabled: could not start it ({e}). Flag evaluation is unaffected."
+                ),
+            }
         }
         let mut callback_thread = None;
         if let Some(f) = self.on_config_update {

@@ -1058,10 +1058,13 @@ fn flush_waits_at_most_5s() {
     assert_eq!(h.state().retained_count, 1);
 }
 
-#[test]
-fn close_and_flush_inside_on_config_update_do_not_block() {
-    let stub = TelemetryStub::start();
-    let dir = workspace();
+/// A client on the real clock whose callback (flushes and then) closes it
+/// through a `WeakClient`.
+fn callback_closing_client(
+    stub: &TelemetryStub,
+    dir: &TempDir,
+    flush_first: bool,
+) -> (Client, Arc<std::sync::atomic::AtomicUsize>) {
     let weak = Arc::new(Mutex::new(crate::WeakClient::default()));
     let w = Arc::clone(&weak);
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1072,26 +1075,177 @@ fn close_and_flush_inside_on_config_update_do_not_block() {
         .datadir(dir.path())
         .environment("Production")
         .telemetry_url(stub.url())
+        .quonfig_user_context(false)
         .on_config_update(move || {
             c2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if let Some(c) = crate::sync::lock(&w).upgrade() {
-                c.flush();
+                if flush_first {
+                    c.flush();
+                }
                 c.close();
             }
         })
         .build()
         .unwrap();
     *crate::sync::lock(&weak) = client.downgrade();
-    let _ = client.get_string("cfg-00", None);
-    // A second delivery runs the callback with a live WeakClient.
+    (client, calls)
+}
+
+fn redeliver(client: &Client, dir: &TempDir) {
     client.install_and_deliver(
         crate::workspace::load_workspace_envelope(dir.path(), Some("Production"))
             .unwrap()
             .envelope,
     );
+}
+
+#[test]
+fn close_and_flush_inside_on_config_update_do_not_block() {
+    let stub = TelemetryStub::start();
+    // The callback's flush POST is held; a blocking flush would wait 5s.
+    stub.script([StubStep::hang()]);
+    let dir = workspace();
+    let (client, calls) = callback_closing_client(&stub, &dir, true);
+    let _ = client.get_string("cfg-00", None);
+    // A second delivery runs the callback with a live WeakClient.
+    let started = std::time::Instant::now();
+    redeliver(&client, &dir);
+    let took = started.elapsed();
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert!(
+        took < Duration::from_secs(1),
+        "flush()/close() inside the callback blocked for {took:?}"
+    );
     client.close(); // joins what the callback only asked to stop
     drop(client);
+}
+
+#[test]
+fn close_after_a_callback_close_waits_for_the_final_send() {
+    let stub = TelemetryStub::start();
+    let dir = workspace();
+    let (client, _) = callback_closing_client(&stub, &dir, false);
+    let _ = client.get_string("cfg-07", None);
+    redeliver(&client, &dir);
+    // The callback only asked for the final send; this close must let it
+    // finish instead of cancelling it.
+    client.close();
+    let sent =
+        (0..stub.post_count()).any(|i| String::from_utf8_lossy(&stub.body(i)).contains("cfg-07"));
+    assert!(
+        sent,
+        "the final window was lost: {} POST(s)",
+        stub.post_count()
+    );
+}
+
+#[test]
+fn a_2xx_whose_body_read_fails_counts_as_sent() {
+    let h = Harness::new();
+    h.stub.script([StubStep::truncated(200)]);
+    h.record(1);
+    h.tick();
+    assert_eq!(h.stub.post_count(), 1);
+    let st = h.state();
+    assert_eq!(
+        st.retained_count, 0,
+        "an accepted batch was kept for resend"
+    );
+    h.record(2);
+    h.tick(); // no 30s floor after a success
+    assert_eq!(h.stub.post_count(), 2, "{}", h.dump());
+}
+
+#[test]
+fn a_telemetry_client_that_cannot_be_built_disables_telemetry_not_the_client() {
+    let dir = workspace();
+    let client = Client::builder()
+        .with_bootstrap_env(BootstrapEnv::Map(Arc::new(HashMap::new())))
+        .sdk_key("k")
+        .datadir(dir.path())
+        .environment("Production")
+        .telemetry_url("http://127.0.0.1:9")
+        .quonfig_user_context(false)
+        .with_telemetry_hooks(TelemetryTestHooks {
+            fail_http_client: true,
+            ..TelemetryTestHooks::default()
+        })
+        .build()
+        .expect("a telemetry failure must not fail build()");
+    assert!(client.diagnostics().is_none(), "telemetry should be off");
+    assert_eq!(
+        client.get_string("cfg-03", None).unwrap().as_deref(),
+        Some("v-cfg-03")
+    );
+    client.flush();
+    client.close();
+}
+
+/// Readers on several threads keep the record queue full; ticks, flush()
+/// and close() must still run within their deadlines.
+#[test]
+fn hot_readers_do_not_starve_ticks_flush_or_close() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let stub = TelemetryStub::start();
+    let dir = workspace();
+    let client = Client::builder()
+        .with_bootstrap_env(BootstrapEnv::Map(Arc::new(HashMap::new())))
+        .sdk_key("k")
+        .datadir(dir.path())
+        .environment("Production")
+        .telemetry_url(stub.url())
+        .telemetry_sync_interval(Duration::from_millis(100))
+        .quonfig_user_context(false)
+        .build()
+        .unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let readers: Vec<_> = (0..4)
+        .map(|t| {
+            let c = client.clone();
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let mut n = 0usize;
+                while !stop.load(Ordering::Relaxed) {
+                    let ctx = Contexts::new().with("user", [("key", format!("u-{t}-{}", n % 50))]);
+                    let _ = c.get_string(&format!("cfg-{:02}", n % FIXTURE_CONFIGS), Some(&ctx));
+                    n += 1;
+                }
+            })
+        })
+        .collect();
+    // Run `f` on a thread and report whether it finished within `bound`.
+    let within = |bound: Duration, f: Box<dyn FnOnce() + Send>| {
+        let t = std::thread::spawn(f);
+        let deadline = std::time::Instant::now() + bound;
+        while !t.is_finished() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let done = t.is_finished();
+        (t, done)
+    };
+    let mut outcome = Vec::new();
+    // A tick POSTs within a few intervals.
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while stub.post_count() == 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    outcome.push(("tick", stub.post_count() > 0));
+    let c = client.clone();
+    let (flusher, done) = within(Duration::from_secs(7), Box::new(move || c.flush()));
+    outcome.push(("flush", done));
+    let c = client.clone();
+    let (closer, done) = within(Duration::from_secs(7), Box::new(move || c.close()));
+    outcome.push(("close", done));
+    // Stop the readers either way, so a starved worker cannot hang the test.
+    stop.store(true, Ordering::Relaxed);
+    for r in readers {
+        r.join().unwrap();
+    }
+    flusher.join().unwrap();
+    closer.join().unwrap();
+    for (what, ok) in outcome {
+        assert!(ok, "{what} was starved by the hot readers");
+    }
 }
 
 #[test]
