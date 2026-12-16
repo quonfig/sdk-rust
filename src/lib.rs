@@ -44,6 +44,10 @@ pub(crate) const SDK_VERSION_HEADER: &str = concat!("rust-", env!("CARGO_PKG_VER
 mod tests {
     #[test]
     fn sdk_version_header_names_rust_and_the_crate_version() {
-        assert_eq!(super::SDK_VERSION_HEADER, "rust-0.1.0");
+        let header = super::SDK_VERSION_HEADER;
+        assert_eq!(
+            header.strip_prefix("rust-"),
+            Some(env!("CARGO_PKG_VERSION"))
+        );
     }
 }

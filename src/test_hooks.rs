@@ -12,6 +12,10 @@ use tokio::runtime::Handle;
 
 pub use crate::wait::WaitKind;
 
+/// How long clock control waits for the SDK thread to answer, so a stalled
+/// runtime fails the test instead of hanging it.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// A bootstrap environment map for one client, used instead of the process
 /// environment for `QUONFIG_ENVIRONMENT`, `QUONFIG_DOMAIN`,
 /// `QUONFIG_BACKEND_SDK_KEY`, `QUONFIG_DEV_CONTEXT` and `HOME`. A variable
@@ -94,8 +98,8 @@ impl Diagnostics {
             }
             let _ = tx.send(());
         });
-        rx.recv()
-            .expect("the SDK runtime stopped while advancing its clock");
+        rx.recv_timeout(REPLY_TIMEOUT)
+            .expect("the SDK runtime stopped or stalled while advancing its clock");
     }
 
     /// How far the paused clock has moved since the runtime started.
@@ -109,7 +113,8 @@ impl Diagnostics {
         self.handle.spawn(async move {
             let _ = tx.send(tokio::time::Instant::now() - origin);
         });
-        rx.recv().expect("the SDK runtime stopped")
+        rx.recv_timeout(REPLY_TIMEOUT)
+            .expect("the SDK runtime stopped or stalled")
     }
 
     fn check_callable(&self) -> tokio::time::Instant {
