@@ -40,3 +40,28 @@ updates:
       # hand any bump that raises a dependency's rust-version above our MSRV.
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]
+      # Dependabot calls 0.x -> 0.(x+1) a semver-minor update, so the rule
+      # above does not catch it. Ignore minor updates of every 0.x runtime
+      # dependency by name; keep this list in step with Cargo.toml.
+      - dependency-name: "reqwest"
+        update-types: ["version-update:semver-minor"]
+      - dependency-name: "rustls"
+        update-types: ["version-update:semver-minor"]
+      - dependency-name: "rustls-platform-verifier"
+        update-types: ["version-update:semver-minor"]
+      - dependency-name: "futures-util"
+        update-types: ["version-update:semver-minor"]
+      - dependency-name: "futures"
+        update-types: ["version-update:semver-minor"]
+      - dependency-name: "log"
+        update-types: ["version-update:semver-minor"]
+      - dependency-name: "hkdf"
+        update-types: ["version-update:semver-minor"]
+      - dependency-name: "sha2"
+        update-types: ["version-update:semver-minor"]
+      - dependency-name: "aes-gcm"
+        update-types: ["version-update:semver-minor"]
+      - dependency-name: "base64"
+        update-types: ["version-update:semver-minor"]
+      - dependency-name: "md-5"
+        update-types: ["version-update:semver-minor"]
