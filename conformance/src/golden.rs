@@ -1,6 +1,9 @@
 //! The canonical output form of ITD `corpus/golden-v1` (corpus README,
 //! "Canonical output"), as sdk-go `golden_corpus_test.go` writes it.
 
+use quonfig::ContextValue;
+use serde_json::value::RawValue;
+
 /// A JSON string with no HTML escaping, as Go's `json.Encoder` with
 /// `SetEscapeHTML(false)` writes it.
 pub fn json_string(s: &str) -> String {
@@ -14,6 +17,9 @@ pub fn json_string(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            // Go 1.22 and later (sdk-go's go.mod is go 1.23).
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
             // Go escapes the other control characters, and U+2028 and
             // U+2029, as \u00XX / \u202X even with HTML escaping off.
             c if c < ' ' || c == '\u{2028}' || c == '\u{2029}' => {
@@ -24,6 +30,55 @@ pub fn json_string(s: &str) -> String {
     }
     out.push('"');
     out
+}
+
+/// A corpus context value, sdk-go `goldenV1Value`: the number token's own
+/// text decides, so an integer token is an `i64` (clamped to the `i64`
+/// range, as Go's ignored `strconv.ParseInt` error leaves it; `-0` is 0), a
+/// token with `.`, `e` or `E` a double, `null` a present null, an array a
+/// list. Read from the raw text, so it does not depend on serde_json's
+/// `arbitrary_precision` feature.
+pub fn context_value(raw: &RawValue) -> Result<ContextValue, String> {
+    let text = raw.get().trim();
+    match text.as_bytes().first() {
+        Some(b'-' | b'0'..=b'9') => {
+            if text.contains(['.', 'e', 'E']) {
+                text.parse::<f64>()
+                    .map(ContextValue::Double)
+                    .map_err(|e| format!("number {text}: {e}"))
+            } else {
+                let digits = text.strip_prefix('-').unwrap_or(text);
+                if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(format!("number {text}"));
+                }
+                Ok(ContextValue::Int(text.parse::<i64>().unwrap_or(
+                    if text.starts_with('-') {
+                        i64::MIN
+                    } else {
+                        i64::MAX
+                    },
+                )))
+            }
+        }
+        Some(b'[') => {
+            let items: Vec<Box<RawValue>> =
+                serde_json::from_str(text).map_err(|e| format!("list {text}: {e}"))?;
+            items
+                .iter()
+                .map(|i| context_value(i))
+                .collect::<Result<_, _>>()
+                .map(ContextValue::List)
+        }
+        Some(b'{') => Err("object-valued context property".into()),
+        _ => match serde_json::from_str::<serde_json::Value>(text)
+            .map_err(|e| format!("value {text}: {e}"))?
+        {
+            serde_json::Value::Null => Ok(ContextValue::Null),
+            serde_json::Value::Bool(b) => Ok(ContextValue::Bool(b)),
+            serde_json::Value::String(s) => Ok(ContextValue::String(s)),
+            _ => Err(format!("unexpected context value {text}")),
+        },
+    }
 }
 
 /// A binary64 in the corpus's canonical double form. `None` for a
@@ -182,6 +237,40 @@ mod tests {
         assert_eq!(json_string("\n\r\t"), r#""\n\r\t""#);
         assert_eq!(json_string("\u{1}\u{1f}"), r#""\u0001\u001f""#);
         assert_eq!(json_string("\u{2028}\u{2029}"), "\"\\u2028\\u2029\"");
+        // Go 1.22+ writes U+0008 and U+000C as \b and \f.
+        assert_eq!(json_string("a\u{8}b\u{c}c"), r#""a\bb\fc""#);
         assert_eq!(json_string("h\u{e9}llo"), "\"h\u{e9}llo\"");
+    }
+
+    fn raw(s: &str) -> Box<RawValue> {
+        RawValue::from_string(s.to_owned()).unwrap()
+    }
+
+    // sdk-go goldenV1Value: the token text decides int or double.
+    #[test]
+    fn context_value_follows_the_token_text() {
+        use quonfig::ContextValue as V;
+        for (token, want) in [
+            ("-0", V::Int(0)),
+            ("7", V::Int(7)),
+            ("-12", V::Int(-12)),
+            // strconv.ParseInt clamps out of range; Go ignores the error.
+            ("99999999999999999999", V::Int(i64::MAX)),
+            ("-99999999999999999999", V::Int(i64::MIN)),
+            ("1.5", V::Double(1.5)),
+            ("-0.0", V::Double(-0.0)),
+            ("1e2", V::Double(100.0)),
+            ("2E-1", V::Double(0.2)),
+            ("null", V::Null),
+            ("true", V::Bool(true)),
+            ("\"s\"", V::String("s".into())),
+            (
+                "[1, 2.0, \"x\"]",
+                V::List(vec![V::Int(1), V::Double(2.0), V::String("x".into())]),
+            ),
+        ] {
+            assert_eq!(context_value(&raw(token)).unwrap(), want, "token {token}");
+        }
+        assert!(context_value(&raw("{}")).is_err());
     }
 }

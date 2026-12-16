@@ -34,10 +34,9 @@ use std::sync::Arc;
 
 use quonfig::test_hooks::{BootstrapEnv, TelemetryStub};
 use quonfig::{BoundClient, Client, ContextValue, Contexts, EvalError};
-use quonfig_conformance::golden::{canonical_double, canonical_json, json_string};
+use quonfig_conformance::golden::{self, canonical_double, canonical_json, json_string};
 use quonfig_conformance::itd_path;
 use serde::Deserialize;
-use serde_json::Value;
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 
@@ -88,7 +87,7 @@ struct Read {
 struct Case {
     id: String,
     key: String,
-    contexts: BTreeMap<String, BTreeMap<String, serde_json::Map<String, Value>>>,
+    contexts: BTreeMap<String, BTreeMap<String, Props>>,
     #[allow(dead_code)]
     env_vars: Vec<String>,
     reads: Vec<Read>,
@@ -199,39 +198,19 @@ fn do_read(r: &Reader<'_>, key: &str, rd: &Read) -> Result<String, String> {
     }
 }
 
-/// A corpus context value: an integer token is an `i64`, a token with `.`,
-/// `e` or `E` a double, `null` a present null, an array a list.
-fn context_value(v: &Value) -> Result<ContextValue, String> {
-    Ok(match v {
-        Value::Null => ContextValue::Null,
-        Value::Bool(b) => ContextValue::Bool(*b),
-        Value::String(s) => ContextValue::String(s.clone()),
-        Value::Number(n) => {
-            let text = n.to_string();
-            if text.contains(['.', 'e', 'E']) {
-                ContextValue::Double(n.as_f64().ok_or_else(|| format!("number {n}"))?)
-            } else {
-                ContextValue::Int(
-                    n.as_i64()
-                        .ok_or_else(|| format!("integer {n} outside i64"))?,
-                )
-            }
-        }
-        Value::Array(items) => {
-            ContextValue::List(items.iter().map(context_value).collect::<Result<_, _>>()?)
-        }
-        Value::Object(_) => return Err("object-valued context property".into()),
-    })
-}
+/// A named context's properties, kept as raw JSON so a number's own token
+/// text decides int or double ([`golden::context_value`]) with any serde_json
+/// feature setting.
+type Props = BTreeMap<String, Box<RawValue>>;
 
 /// One tier as a public `Contexts`. A named context that is `{}` is a named
 /// context with no properties.
-fn contexts(tier: &BTreeMap<String, serde_json::Map<String, Value>>) -> Result<Contexts, String> {
+fn contexts(tier: &BTreeMap<String, Props>) -> Result<Contexts, String> {
     let mut cs = Contexts::new();
     for (name, props) in tier {
         let props: Vec<(String, ContextValue)> = props
             .iter()
-            .map(|(k, v)| Ok((k.clone(), context_value(v)?)))
+            .map(|(k, v)| Ok((k.clone(), golden::context_value(v)?)))
             .collect::<Result<_, String>>()?;
         cs = cs.with(name.clone(), props);
     }
@@ -248,10 +227,7 @@ struct Pool {
 }
 
 impl Pool {
-    fn get(
-        &mut self,
-        global: Option<&BTreeMap<String, serde_json::Map<String, Value>>>,
-    ) -> Result<&Client, String> {
+    fn get(&mut self, global: Option<&BTreeMap<String, Props>>) -> Result<&Client, String> {
         let key = match global {
             None => "<none>".to_owned(),
             Some(g) => serde_json::to_string(g).map_err(|e| e.to_string())?,
