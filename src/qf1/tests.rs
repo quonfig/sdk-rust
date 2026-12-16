@@ -33,7 +33,7 @@ fn s<'a>(v: &'a Value, k: &str) -> &'a str {
 }
 
 fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
+    hex_lower(b)
 }
 
 fn unhex(s: &str) -> Vec<u8> {

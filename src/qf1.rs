@@ -309,7 +309,18 @@ pub(crate) struct Keyset {
 /// `SHA-256(pub)[0:4]` as lowercase hex.
 pub(crate) fn fingerprint(public: &[u8]) -> String {
     let sum = Sha256::digest(public);
-    sum[..4].iter().map(|b| format!("{b:02x}")).collect()
+    hex_lower(&sum[..4])
+}
+
+/// Lowercase hex of `b`.
+pub(crate) fn hex_lower(b: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(b.len() * 2);
+    for x in b {
+        s.push(char::from(DIGITS[usize::from(x >> 4)]));
+        s.push(char::from(DIGITS[usize::from(x & 0x0f)]));
+    }
+    s
 }
 
 /// Parses the value of the variable named `name` (spec 6.2); `None` when
