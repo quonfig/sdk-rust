@@ -41,3 +41,8 @@ follows [Semantic Versioning](https://semver.org/).
   A failure fails only that read with `EvalError::UnableToDecrypt` and its
   `Qf1ErrorClass`; messages never hold key material, the stored value or the
   plaintext.
+- CI replays the shared golden evaluation corpus (ITD `corpus/golden-v1`, 20,000
+  cases) through the public client with zero differences from sdk-go v2.2.1,
+  pinned by the hash of the output stream, and runs the conformance suite and
+  the corpus again with serde_json's `arbitrary_precision` and `preserve_order`
+  on.

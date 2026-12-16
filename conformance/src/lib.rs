@@ -9,6 +9,7 @@
 use std::path::{Path, PathBuf};
 
 pub mod eval_cases;
+pub mod golden;
 pub mod openfeature;
 mod telemetry_cases;
 
