@@ -104,7 +104,7 @@ impl<T: Into<ContextValue>> From<Option<T>> for ContextValue {
 }
 
 /// The properties of one named context.
-type Properties = HashMap<String, ContextValue>;
+pub(crate) type Properties = HashMap<String, ContextValue>;
 
 /// A set of named evaluation contexts.
 ///
@@ -160,6 +160,16 @@ impl Contexts {
     /// Whether the set holds no named contexts.
     pub fn is_empty(&self) -> bool {
         self.named.is_empty()
+    }
+
+    /// Every named context in the set, in no particular order.
+    pub(crate) fn iter_named(&self) -> impl Iterator<Item = (&String, &Arc<Properties>)> {
+        self.named.iter()
+    }
+
+    /// Whether the set has a named context `name`.
+    pub(crate) fn has_named(&self, name: &str) -> bool {
+        self.named.contains_key(name)
     }
 
     /// The properties of the named context `name`, if the set has it.

@@ -117,6 +117,10 @@ impl Client {
             tiers[n] = t;
             n += 1;
         }
+        // Go records the context after the lookup, before evaluating.
+        if let Some(rec) = &shared.telemetry {
+            rec.record_context(&tiers[..n]);
+        }
         let Some(m) = cfg.evaluate_in(&tiers[..n], &snapshot.configs) else {
             return f(Outcome::NoMatch {
                 cfg,
@@ -131,6 +135,11 @@ impl Client {
         } else {
             resolve_value(m.value, &cfg.key, &cfg.value_type, &*shared.env_lookup)
         };
+        // Recorded before the resolver error is looked at, so a failed
+        // decrypt is counted, as in Go (plan D12 (a)).
+        if let Some(rec) = &shared.telemetry {
+            rec.record_eval(cfg, &m, value.as_deref().ok());
+        }
         f(Outcome::Matched {
             cfg,
             m,

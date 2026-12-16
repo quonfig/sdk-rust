@@ -16,6 +16,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use arc_swap::ArcSwapOption;
 
@@ -27,8 +28,10 @@ use crate::error::BuildError;
 use crate::eval::Compiled;
 use crate::qf1::Reader;
 use crate::resolve::{EnvLookup, process_env_lookup};
-use crate::runtime::on_sdk_thread;
+use crate::runtime::{RuntimeOptions, SdkRuntime, on_sdk_thread};
 use crate::sync::lock;
+use crate::telemetry::worker::{Command, Reply, Worker};
+use crate::telemetry::{ContextTelemetryMode, Options as TelemetryOptions, Recorder};
 use crate::workspace::load_workspace_envelope;
 
 /// An installed config set, compiled for evaluation in its environment.
@@ -95,6 +98,8 @@ pub(crate) struct Shared {
     pub(crate) hash_property_warned: Mutex<HashSet<Box<str>>>,
     /// The `on_config_update` delivery queue, when a callback is set.
     pub(crate) callbacks: Option<Callbacks>,
+    /// The getters' side of telemetry, when telemetry is on.
+    pub(crate) telemetry: Option<Arc<Recorder>>,
 }
 
 impl Shared {
@@ -110,6 +115,7 @@ impl Shared {
             read_failure_warned: Mutex::new(HashSet::new()),
             hash_property_warned: Mutex::new(HashSet::new()),
             callbacks: None,
+            telemetry: None,
         }
     }
 
@@ -177,6 +183,89 @@ pub(crate) struct Handle {
     pub(crate) shared: Arc<Shared>,
     callback_thread: Mutex<Option<JoinHandle<()>>>,
     closed: AtomicBool,
+    telemetry: Option<TelemetryTask>,
+}
+
+/// The telemetry task and the SDK runtime it runs on.
+pub(crate) struct TelemetryTask {
+    commands: tokio::sync::mpsc::UnboundedSender<Command>,
+    runtime: Mutex<Option<SdkRuntime>>,
+    #[cfg(feature = "test-hooks")]
+    pub(crate) diagnostics: crate::test_hooks::Diagnostics,
+}
+
+/// How long a blocking `close()` or `flush()` waits, in real time, for the
+/// telemetry task's answer. The task bounds its own send to 5s on the SDK
+/// clock; this only guards against a stalled runtime.
+const TELEMETRY_REPLY_BOUND: Duration = Duration::from_secs(10);
+
+impl TelemetryTask {
+    /// Starts the runtime and the telemetry task. The tick schedule starts
+    /// before this returns.
+    fn start(
+        opts: TelemetryOptions,
+        recorder: Arc<Recorder>,
+        rx: std::sync::mpsc::Receiver<crate::telemetry::Item>,
+        runtime: RuntimeOptions,
+    ) -> Result<Self, String> {
+        let http = crate::http::telemetry_client(opts.connect_timeout)?;
+        let rt = SdkRuntime::start(runtime).map_err(|e| e.to_string())?;
+        let (commands, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        #[cfg(feature = "test-hooks")]
+        let diagnostics = crate::test_hooks::Diagnostics::new(&rt)
+            .with_telemetry(commands.clone(), Arc::clone(&recorder));
+        let worker = Worker::new(recorder, rx, opts, http);
+        rt.handle().spawn(worker.run(cmd_rx, started_tx));
+        started_rx
+            .recv()
+            .map_err(|_| "the telemetry task did not start".to_owned())?;
+        Ok(Self {
+            commands,
+            #[cfg(feature = "test-hooks")]
+            diagnostics,
+            runtime: Mutex::new(Some(rt)),
+        })
+    }
+
+    /// The final send, then the runtime stops (P8). Blocking unless called
+    /// on an SDK thread, which only asks for the final send.
+    fn close(&self) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sent = self.commands.send(Command::Close(Reply::Sync(tx))).is_ok();
+        if on_sdk_thread() {
+            return; // the runtime stops when the last handle drops
+        }
+        if sent {
+            let _ = rx.recv_timeout(TELEMETRY_REPLY_BOUND);
+        }
+        let rt = lock(&self.runtime).take();
+        drop(rt); // joins the runtime thread
+    }
+
+    async fn close_async(&self) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if self.commands.send(Command::Close(Reply::Async(tx))).is_ok() {
+            let _ = rx.await;
+        }
+        if let Some(mut rt) = lock(&self.runtime).take() {
+            rt.detach();
+        }
+    }
+
+    fn flush(&self) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        if self.commands.send(Command::Flush(Reply::Sync(tx))).is_ok() && !on_sdk_thread() {
+            let _ = rx.recv_timeout(TELEMETRY_REPLY_BOUND);
+        }
+    }
+
+    async fn flush_async(&self) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if self.commands.send(Command::Flush(Reply::Async(tx))).is_ok() {
+            let _ = rx.await;
+        }
+    }
 }
 
 impl Handle {
@@ -185,9 +274,18 @@ impl Handle {
     /// (from inside a callback), which only signals. A close() from the
     /// application still joins after a callback has already closed.
     fn close(&self) {
-        if !self.closed.swap(true, Ordering::AcqRel) {
+        let first = !self.closed.swap(true, Ordering::AcqRel);
+        if first {
             if let Some(cb) = &self.shared.callbacks {
                 cb.stop();
+            }
+        }
+        if let Some(t) = &self.telemetry {
+            if first {
+                t.close();
+            } else if !on_sdk_thread() {
+                // An earlier close from a callback only asked; stop it now.
+                drop(lock(&t.runtime).take());
             }
         }
         if on_sdk_thread() {
@@ -207,6 +305,13 @@ impl Drop for Handle {
         // Signal only: the callback thread exits once its queue drains.
         if let Some(cb) = &self.shared.callbacks {
             cb.stop();
+        }
+        // Signal only: dropping the runtime cancels the telemetry task
+        // without a final send (call close() for that).
+        if let Some(t) = &self.telemetry {
+            if let Some(mut rt) = lock(&t.runtime).take() {
+                rt.detach();
+            }
         }
     }
 }
@@ -280,8 +385,60 @@ impl Client {
     /// queued `on_config_update` delivery has run. Idempotent, and safe to
     /// call from inside `on_config_update`. Getters keep answering from the
     /// config the client holds.
+    ///
+    /// With telemetry on, `close()` first sends the current telemetry
+    /// window in one POST bounded by 5 seconds; batches kept from earlier
+    /// failed sends are abandoned.
     pub fn close(&self) {
         self.handle.close();
+    }
+
+    /// [`close`](Self::close) without blocking the caller's thread: the
+    /// final telemetry send runs on the SDK thread, and the returned future
+    /// completes when it has finished (at most 5 seconds). Works on any
+    /// executor.
+    pub async fn close_async(&self) {
+        let h = &self.handle;
+        let first = !h.closed.swap(true, Ordering::AcqRel);
+        if first {
+            if let Some(cb) = &h.shared.callbacks {
+                cb.stop();
+            }
+            if let Some(t) = &h.telemetry {
+                t.close_async().await;
+            }
+        }
+    }
+
+    /// Sends the telemetry collected so far now, instead of at the next
+    /// sync interval, and blocks until that send has finished (bounded by
+    /// 5 seconds). Never fails; a no-op when telemetry is off or the client
+    /// is closed. On an SDK thread (inside `on_config_update`) it only asks
+    /// for the send. The send follows the usual retry rules, so a failed
+    /// batch is kept and sent again later.
+    pub fn flush(&self) {
+        if let Some(t) = &self.handle.telemetry {
+            t.flush();
+        }
+    }
+
+    /// [`flush`](Self::flush) without blocking the caller's thread. Works
+    /// on any executor.
+    pub async fn flush_async(&self) {
+        if let Some(t) = &self.handle.telemetry {
+            t.flush_async().await;
+        }
+    }
+
+    /// Test-only view of the client's SDK runtime and telemetry, when
+    /// telemetry is on.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn diagnostics(&self) -> Option<crate::test_hooks::Diagnostics> {
+        self.handle
+            .telemetry
+            .as_ref()
+            .map(|t| t.diagnostics.clone())
     }
 
     /// How many times a config set has been installed over the client's
@@ -320,6 +477,7 @@ impl Client {
                 shared: Arc::new(shared),
                 callback_thread: Mutex::new(None),
                 closed: AtomicBool::new(false),
+                telemetry: None,
             }),
         }
     }
@@ -346,6 +504,133 @@ pub struct ClientBuilder {
     logger_key: Option<String>,
     on_config_update: Option<ConfigUpdateFn>,
     bootstrap_env: BootstrapEnv,
+    telemetry: TelemetrySettings,
+}
+
+/// The telemetry setters' values; `None` means the default.
+#[derive(Default)]
+struct TelemetrySettings {
+    url: Option<String>,
+    collect_evaluation_summaries: Option<bool>,
+    context_mode: Option<ContextTelemetryMode>,
+    sync_interval: Option<Duration>,
+    all_disabled: bool,
+    max_evaluation_summaries: Option<usize>,
+    max_context_shape_fields: Option<usize>,
+    max_example_contexts: Option<usize>,
+    max_example_contexts_seen: Option<usize>,
+    max_retained_batches: Option<usize>,
+    max_retained_bytes: Option<usize>,
+    max_retained_age: Option<Duration>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    hooks: TelemetryTestHooks,
+}
+
+/// Test seams for telemetry (plan section 5.1); not covered by semver.
+#[cfg(any(test, feature = "test-hooks"))]
+#[derive(Default)]
+pub(crate) struct TelemetryTestHooks {
+    pub(crate) paused_clock: bool,
+    pub(crate) timeout: Option<Duration>,
+    pub(crate) log: Option<Arc<Mutex<Vec<(log::Level, String)>>>>,
+    pub(crate) disable_context_dedupe: bool,
+    pub(crate) example_now: Option<crate::telemetry::aggregators::Now>,
+}
+
+impl TelemetrySettings {
+    /// Checks the values and fills in the defaults (Go `options.go`).
+    fn resolve(
+        self,
+        sdk_key: &str,
+        domain: Option<String>,
+    ) -> Result<(TelemetryOptions, RuntimeOptions), BuildError> {
+        if self.url.as_deref() == Some("") {
+            return Err(BuildError::Config("telemetry URL must not be empty".into()));
+        }
+        if self.sync_interval.is_some_and(|d| d.is_zero()) {
+            return Err(BuildError::Config(
+                "telemetry sync interval must be greater than zero".into(),
+            ));
+        }
+        let caps = [
+            (
+                "telemetry_max_evaluation_summaries",
+                self.max_evaluation_summaries,
+            ),
+            (
+                "telemetry_max_context_shape_fields",
+                self.max_context_shape_fields,
+            ),
+            ("telemetry_max_example_contexts", self.max_example_contexts),
+            (
+                "telemetry_max_example_contexts_seen",
+                self.max_example_contexts_seen,
+            ),
+            ("telemetry_max_retained_batches", self.max_retained_batches),
+            ("telemetry_max_retained_bytes", self.max_retained_bytes),
+        ];
+        if let Some((name, _)) = caps.iter().find(|(_, v)| *v == Some(0)) {
+            return Err(BuildError::Config(format!(
+                "{name} must be greater than zero"
+            )));
+        }
+        if self.max_retained_age.is_some_and(|d| d.is_zero()) {
+            return Err(BuildError::Config(
+                "telemetry_max_retained_age must be greater than zero".into(),
+            ));
+        }
+        // Explicit URL, then QUONFIG_DOMAIN, then quonfig.com.
+        let url = self.url.unwrap_or_else(|| {
+            format!(
+                "https://telemetry.{}",
+                domain.as_deref().unwrap_or("quonfig.com")
+            )
+        });
+        let mut o = TelemetryOptions::new(sdk_key.to_owned(), url);
+        if let Some(v) = self.collect_evaluation_summaries {
+            o.collect_evaluation_summaries = v;
+        }
+        if let Some(v) = self.context_mode {
+            o.context_mode = v;
+        }
+        if self.all_disabled {
+            o.collect_evaluation_summaries = false;
+            o.context_mode = ContextTelemetryMode::None;
+        }
+        o.sync_interval = self.sync_interval.unwrap_or(o.sync_interval);
+        o.max_evaluation_summaries = self
+            .max_evaluation_summaries
+            .unwrap_or(o.max_evaluation_summaries);
+        o.max_context_shape_fields = self
+            .max_context_shape_fields
+            .unwrap_or(o.max_context_shape_fields);
+        o.max_example_contexts = self.max_example_contexts.unwrap_or(o.max_example_contexts);
+        o.max_example_contexts_seen = self
+            .max_example_contexts_seen
+            .unwrap_or(o.max_example_contexts_seen);
+        o.max_retained_batches = self.max_retained_batches.unwrap_or(o.max_retained_batches);
+        o.max_retained_bytes = self.max_retained_bytes.unwrap_or(o.max_retained_bytes);
+        o.max_retained_age = self.max_retained_age.unwrap_or(o.max_retained_age);
+        #[allow(unused_mut)]
+        let mut rt = RuntimeOptions::default();
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            let h = self.hooks;
+            #[cfg(feature = "test-hooks")]
+            {
+                rt.paused_clock = h.paused_clock;
+            }
+            if let Some(t) = h.timeout {
+                o.timeout = t;
+            }
+            o.log.capture = h.log;
+            o.dedupe = !h.disable_context_dedupe;
+            if let Some(now) = h.example_now {
+                o.example_now = now;
+            }
+        }
+        Ok((o, rt))
+    }
 }
 
 /// Prints the settings without the SDK key, so a logged or `dbg!`-ed
@@ -365,7 +650,8 @@ impl std::fmt::Debug for ClientBuilder {
                 &self.on_config_update.as_ref().map(|_| "<fn>"),
             )
             .field("bootstrap_env", &self.bootstrap_env)
-            .finish()
+            .field("telemetry_url", &self.telemetry.url)
+            .finish_non_exhaustive()
     }
 }
 
@@ -442,6 +728,105 @@ impl ClientBuilder {
         self
     }
 
+    /// The telemetry service's base URL; POSTs go to
+    /// `<url>/api/v1/telemetry/`. Defaults to `https://telemetry.<domain>`,
+    /// with the domain from `QUONFIG_DOMAIN`, else `quonfig.com`. An empty
+    /// URL is rejected by [`build`](Self::build).
+    pub fn telemetry_url(mut self, url: impl Into<String>) -> Self {
+        self.telemetry.url = Some(url.into());
+        self
+    }
+
+    /// Whether to send evaluation summaries: per config, rule and value,
+    /// how often it was served. On by default.
+    pub fn collect_evaluation_summaries(mut self, enabled: bool) -> Self {
+        self.telemetry.collect_evaluation_summaries = Some(enabled);
+        self
+    }
+
+    /// What context data telemetry sends. Defaults to
+    /// [`ContextTelemetryMode::PeriodicExample`].
+    pub fn context_telemetry_mode(mut self, mode: ContextTelemetryMode) -> Self {
+        self.telemetry.context_mode = Some(mode);
+        self
+    }
+
+    /// How often telemetry is sent. Defaults to 60 seconds; zero is
+    /// rejected by [`build`](Self::build).
+    pub fn telemetry_sync_interval(mut self, interval: Duration) -> Self {
+        self.telemetry.sync_interval = Some(interval);
+        self
+    }
+
+    /// Turns off all telemetry: no evaluation summaries, no context data,
+    /// no telemetry requests.
+    pub fn all_telemetry_disabled(mut self) -> Self {
+        self.telemetry.all_disabled = true;
+        self
+    }
+
+    /// The most distinct evaluation summaries (config, rule, variant and
+    /// value) kept per sync interval; new ones past it are dropped until
+    /// the next send. Default 10,000.
+    pub fn telemetry_max_evaluation_summaries(mut self, max: usize) -> Self {
+        self.telemetry.max_evaluation_summaries = Some(max);
+        self
+    }
+
+    /// The most distinct (context name, field) pairs kept per sync
+    /// interval. Default 10,000.
+    pub fn telemetry_max_context_shape_fields(mut self, max: usize) -> Self {
+        self.telemetry.max_context_shape_fields = Some(max);
+        self
+    }
+
+    /// The most example contexts kept per sync interval. Default 10,000.
+    pub fn telemetry_max_example_contexts(mut self, max: usize) -> Self {
+        self.telemetry.max_example_contexts = Some(max);
+        self
+    }
+
+    /// The most distinct contexts remembered for the once-an-hour example
+    /// limit. Default 100,000.
+    pub fn telemetry_max_example_contexts_seen(mut self, max: usize) -> Self {
+        self.telemetry.max_example_contexts_seen = Some(max);
+        self
+    }
+
+    /// The most failed telemetry batches kept for a later resend. Default 5.
+    pub fn telemetry_max_retained_batches(mut self, max: usize) -> Self {
+        self.telemetry.max_retained_batches = Some(max);
+        self
+    }
+
+    /// The most bytes of failed telemetry batches kept for a later resend.
+    /// Default 2 MiB.
+    pub fn telemetry_max_retained_bytes(mut self, max: usize) -> Self {
+        self.telemetry.max_retained_bytes = Some(max);
+        self
+    }
+
+    /// How long a failed telemetry batch is kept for resend before it is
+    /// dropped. Default 5 minutes.
+    pub fn telemetry_max_retained_age(mut self, max: Duration) -> Self {
+        self.telemetry.max_retained_age = Some(max);
+        self
+    }
+
+    /// Telemetry test seams. Not covered by semver.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn telemetry_test_hooks(mut self, hooks: crate::test_hooks::TelemetryHooks) -> Self {
+        self.telemetry.hooks = hooks.0;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_telemetry_hooks(mut self, hooks: TelemetryTestHooks) -> Self {
+        self.telemetry.hooks = hooks;
+        self
+    }
+
     /// Reads bootstrap variables from a map instead of the process
     /// environment. Test seam (plan section 5.1); not covered by semver.
     #[cfg(feature = "test-hooks")]
@@ -508,11 +893,23 @@ impl ClientBuilder {
             ));
         };
 
+        let domain = from_env("QUONFIG_DOMAIN");
+        let telemetry = match &sdk_key {
+            Some(key) => {
+                let (opts, rt) = self.telemetry.resolve(key, domain.clone())?;
+                opts.collects().then_some((opts, rt))
+            }
+            None => {
+                self.telemetry.resolve("", domain.clone())?;
+                None
+            }
+        };
+
         let mut shared = Shared::new(self.env_lookup.unwrap_or_else(process_env_lookup));
         shared.logger_key = self.logger_key;
         // The oldest tiers: dev context, then the global context over it.
         let dev = if crate::dev_context::enabled(self.quonfig_user_context, env) {
-            let domain = from_env("QUONFIG_DOMAIN").unwrap_or_else(|| "quonfig.com".to_owned());
+            let domain = domain.unwrap_or_else(|| "quonfig.com".to_owned());
             crate::dev_context::load(&crate::dev_context::api_urls_for_domain(&domain), env)
         } else {
             None
@@ -534,6 +931,16 @@ impl ClientBuilder {
             );
         }
 
+        let mut task = None;
+        if let Some((opts, rt)) = telemetry {
+            let (recorder, rx) = Recorder::new(&opts);
+            let recorder = Arc::new(recorder);
+            shared.telemetry = Some(Arc::clone(&recorder));
+            task = Some(
+                TelemetryTask::start(opts, recorder, rx, rt)
+                    .map_err(|e| BuildError::Config(format!("could not start telemetry: {e}")))?,
+            );
+        }
         let mut callback_thread = None;
         if let Some(f) = self.on_config_update {
             let (callbacks, thread) = Callbacks::start(f).map_err(|e| {
@@ -547,6 +954,7 @@ impl ClientBuilder {
                 shared: Arc::new(shared),
                 callback_thread: Mutex::new(callback_thread),
                 closed: AtomicBool::new(false),
+                telemetry: task,
             }),
         };
         // Go: installEnvelope, then deliverConfigUpdates, then return.

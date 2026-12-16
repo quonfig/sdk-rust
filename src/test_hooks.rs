@@ -67,6 +67,71 @@ impl WaitRecorder {
 pub struct Diagnostics {
     handle: Handle,
     clock_origin: Option<tokio::time::Instant>,
+    telemetry: Option<TelemetryDiag>,
+}
+
+#[derive(Debug, Clone)]
+struct TelemetryDiag {
+    commands: tokio::sync::mpsc::UnboundedSender<crate::telemetry::worker::Command>,
+    recorder: Arc<crate::telemetry::Recorder>,
+}
+
+/// The telemetry transport's state (contract `retained_count`,
+/// `retained_bytes`, `telemetry_enabled`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TelemetryState {
+    /// Batches kept for resend.
+    pub retained_count: usize,
+    /// Their bytes.
+    pub retained_bytes: usize,
+    /// False once the server rejected the key.
+    pub enabled: bool,
+    /// A drain (tick or flush) is running.
+    pub tick_running: bool,
+    /// A POST is out.
+    pub post_in_flight: bool,
+}
+
+/// Telemetry test seams for [`crate::ClientBuilder::telemetry_test_hooks`].
+#[derive(Default)]
+pub struct TelemetryHooks(pub(crate) crate::client::TelemetryTestHooks);
+
+impl std::fmt::Debug for TelemetryHooks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TelemetryHooks").finish_non_exhaustive()
+    }
+}
+
+impl TelemetryHooks {
+    /// Builds the SDK runtime with a paused clock.
+    pub fn paused_clock(mut self) -> Self {
+        self.0.paused_clock = true;
+        self
+    }
+
+    /// Overrides the 15s POST deadline.
+    pub fn timeout(mut self, d: Duration) -> Self {
+        self.0.timeout = Some(d);
+        self
+    }
+
+    /// Captures telemetry log lines into `sink` instead of the `log` facade.
+    pub fn capture_logs(mut self, sink: Arc<Mutex<Vec<(log::Level, String)>>>) -> Self {
+        self.0.log = Some(sink);
+        self
+    }
+
+    /// Sends every context through the queue (Go `DisableContextDedupe`).
+    pub fn disable_context_dedupe(mut self) -> Self {
+        self.0.disable_context_dedupe = true;
+        self
+    }
+
+    /// Replaces the clock of the example-context hourly limit.
+    pub fn example_clock(mut self, now: Arc<dyn Fn() -> std::time::Instant + Send + Sync>) -> Self {
+        self.0.example_now = Some(now);
+        self
+    }
 }
 
 impl Diagnostics {
@@ -75,6 +140,92 @@ impl Diagnostics {
         Self {
             handle: rt.handle().clone(),
             clock_origin: rt.clock_origin(),
+            telemetry: None,
+        }
+    }
+
+    pub(crate) fn with_telemetry(
+        mut self,
+        commands: tokio::sync::mpsc::UnboundedSender<crate::telemetry::worker::Command>,
+        recorder: Arc<crate::telemetry::Recorder>,
+    ) -> Self {
+        self.telemetry = Some(TelemetryDiag { commands, recorder });
+        self
+    }
+
+    fn tel(&self) -> &TelemetryDiag {
+        self.telemetry.as_ref().expect("telemetry is off")
+    }
+
+    /// Telemetry records queued and not yet aggregated.
+    pub fn telemetry_pending(&self) -> i64 {
+        self.tel()
+            .recorder
+            .pending
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Waits (real time, up to 5s) until every recorded evaluation and
+    /// context has reached the aggregators.
+    ///
+    /// # Panics
+    ///
+    /// When they do not.
+    pub fn wait_telemetry_recorded(&self) {
+        let deadline = std::time::Instant::now() + REPLY_TIMEOUT;
+        while self.telemetry_pending() > 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "recorded telemetry never reached the aggregators"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// The transport's state.
+    ///
+    /// # Panics
+    ///
+    /// If the telemetry task has stopped.
+    pub fn telemetry_state(&self) -> TelemetryState {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.tel()
+            .commands
+            .send(crate::telemetry::worker::Command::State(tx))
+            .expect("the telemetry task stopped");
+        let s = rx
+            .recv_timeout(REPLY_TIMEOUT)
+            .expect("the telemetry task stalled");
+        TelemetryState {
+            retained_count: s.retained_count,
+            retained_bytes: s.retained_bytes,
+            enabled: s.enabled,
+            tick_running: s.tick_running,
+            post_in_flight: s.post_in_flight,
+        }
+    }
+
+    /// Runs one telemetry tick now, as the timer would.
+    pub fn telemetry_tick(&self) {
+        let _ = self
+            .tel()
+            .commands
+            .send(crate::telemetry::worker::Command::Tick);
+        // The task handles commands in order: once this answers, the tick
+        // has run up to its first POST.
+        let _ = self.telemetry_state();
+    }
+
+    /// Waits (real time, up to 5s) until no drain is running.
+    ///
+    /// # Panics
+    ///
+    /// When one still is.
+    pub fn wait_telemetry_idle(&self) {
+        let deadline = std::time::Instant::now() + REPLY_TIMEOUT;
+        while self.telemetry_state().tick_running {
+            assert!(std::time::Instant::now() < deadline, "tick never finished");
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 
@@ -102,6 +253,21 @@ impl Diagnostics {
             .expect("the SDK runtime stopped or stalled while advancing its clock");
     }
 
+    /// [`advance`](Self::advance) that tolerates the runtime stopping while
+    /// it runs; false when it did.
+    pub fn try_advance(&self, d: Duration) -> bool {
+        self.check_callable();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.handle.spawn(async move {
+            tokio::time::advance(d).await;
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(REPLY_TIMEOUT).is_ok()
+    }
+
     /// How far the paused clock has moved since the runtime started.
     ///
     /// # Panics
@@ -126,6 +292,8 @@ impl Diagnostics {
             .expect("clock control needs an SDK runtime built with a paused clock")
     }
 }
+
+pub use crate::test_stub::{StubRequest, StubStep, TelemetryStub};
 
 /// How many SDK-owned threads (`quonfig-sdk`, `quonfig-callbacks`) are
 /// running in this process.
