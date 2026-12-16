@@ -127,6 +127,93 @@ impl Diagnostics {
     }
 }
 
+/// What the internal evaluator answers for one key: the seam the
+/// conformance runner drives until the typed getters land (plan section 8,
+/// milestones 3a to 4).
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum Evaluation {
+    /// The key is not in the installed config set, or nothing is installed.
+    NotFound,
+    /// The key exists and no rule matched.
+    NoMatch,
+    /// A rule matched.
+    Match(Matched),
+}
+
+/// A matched rule's value, before any typed-getter conversion.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct Matched {
+    /// The value's wire type (`string`, `int`, `weighted_values`, ...).
+    pub value_type: String,
+    /// The value.
+    pub value: RawValue,
+    /// The OpenFeature reason (`STATIC`, `TARGETING_MATCH`, `SPLIT`).
+    pub reason: &'static str,
+    /// The index of the matched rule within its rule list.
+    pub rule_index: usize,
+}
+
+/// A stored value, as decoded.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum RawValue {
+    /// A null value.
+    Null,
+    /// A `bool`.
+    Bool(bool),
+    /// An `int`.
+    Int(i64),
+    /// A `double`.
+    Double(f64),
+    /// A `string`, `log_level` or `duration` (unparsed ISO 8601) value.
+    String(String),
+    /// A `string_list`.
+    StringList(Vec<String>),
+    /// A `json` value, or a value of a type the SDK does not know.
+    Json(serde_json::Value),
+    /// A stored `int` or `double` kept raw because it does not parse.
+    Unparsed(String),
+    /// A value the evaluator does not resolve yet (`provided`,
+    /// `weighted_values`, `schema`).
+    Unresolved,
+}
+
+/// Evaluates `key` against the context `tiers` (oldest first: global,
+/// bound, per-call), with no typed-getter rules applied.
+pub fn evaluate(client: &crate::Client, key: &str, tiers: &[&crate::Contexts]) -> Evaluation {
+    use crate::config::ValueData;
+    let Some(snapshot) = client.snapshot() else {
+        return Evaluation::NotFound;
+    };
+    let Some(cfg) = snapshot.configs.get(key) else {
+        return Evaluation::NotFound;
+    };
+    let Some(m) = cfg.evaluate(tiers) else {
+        return Evaluation::NoMatch;
+    };
+    let value = match &m.value.data {
+        None => RawValue::Null,
+        Some(ValueData::Bool(b)) => RawValue::Bool(*b),
+        Some(ValueData::Int(i)) => RawValue::Int(*i),
+        Some(ValueData::Double(f)) => RawValue::Double(*f),
+        Some(ValueData::String(s)) => RawValue::String(s.clone()),
+        Some(ValueData::StringList(l)) => RawValue::StringList(l.clone()),
+        Some(ValueData::Json(v) | ValueData::Other(v)) => RawValue::Json(v.clone()),
+        Some(ValueData::Unparsed(s)) => RawValue::Unparsed(s.clone()),
+        Some(ValueData::Provided(_) | ValueData::WeightedValues(_) | ValueData::Schema(_)) => {
+            RawValue::Unresolved
+        }
+    };
+    Evaluation::Match(Matched {
+        value_type: m.value.value_type.as_str().to_owned(),
+        value,
+        reason: m.reason.as_str(),
+        rule_index: m.rule_index,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

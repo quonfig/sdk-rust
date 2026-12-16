@@ -45,11 +45,7 @@ fn builder_with_env(vars: &[(&str, &str)]) -> ClientBuilder {
 fn first_rule_value(client: &Client, key: &str) -> Option<ValueData> {
     let snapshot = client.snapshot().expect("a datadir client has a snapshot");
     let cfg = snapshot.configs.get(key)?;
-    let rules = match &cfg.environment {
-        Some(env) => &env.rules,
-        None => &cfg.default.rules,
-    };
-    rules.first()?.value.data.clone()
+    cfg.first_rule_value()?.data.clone()
 }
 
 fn config_err(r: Result<Client, BuildError>) -> String {

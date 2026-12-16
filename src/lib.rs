@@ -9,9 +9,14 @@
 mod client;
 #[allow(dead_code)]
 mod config;
+mod context;
 #[allow(dead_code)]
 mod env;
 mod error;
+#[allow(dead_code)]
+mod eval;
+#[allow(dead_code)]
+mod gofmt;
 #[allow(dead_code)]
 mod goparse;
 #[allow(dead_code)]
@@ -26,6 +31,7 @@ mod wait;
 mod workspace;
 
 pub use client::{Client, ClientBuilder};
+pub use context::{ContextValue, Contexts};
 pub use error::BuildError;
 
 #[cfg(feature = "test-hooks")]
@@ -44,7 +50,6 @@ use base64 as _;
 use fastrand as _;
 use hkdf as _;
 use md5 as _;
-use regex as _;
 use reqwest as _;
 use sha2 as _;
 use x25519_dalek as _;
