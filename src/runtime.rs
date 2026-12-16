@@ -170,6 +170,14 @@ impl SdkRuntime {
         self.clock_origin
     }
 
+    /// Signals the runtime to stop without waiting for its thread.
+    pub(crate) fn detach(&mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+        self.thread.take();
+    }
+
     /// Stops the runtime. Idempotent. Joins the thread unless called from an
     /// SDK-owned thread, which would deadlock.
     pub(crate) fn shutdown(&mut self) {

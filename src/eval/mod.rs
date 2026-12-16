@@ -68,6 +68,9 @@ pub(crate) struct EvalMatch<'a> {
     pub(crate) value: &'a StoredValue,
     /// The index of the rule within its rule list (environment or default).
     pub(crate) rule_index: usize,
+    /// Whether the rule is in the environment's list (else the default
+    /// list). Telemetry finds the stored value again through it.
+    pub(crate) in_env: bool,
     pub(crate) reason: EvalReason,
     /// The chosen variant when the rule's value was weighted (Go
     /// `IsWeighted` and `WeightedValueIndex`).
@@ -223,11 +226,11 @@ impl Compiled {
         use_env: bool,
     ) -> Option<EvalMatch<'a>> {
         if use_env {
-            if let Some(m) = self.evaluate_rules(&self.env_rules, tiers, configs, path) {
+            if let Some(m) = self.evaluate_rules(&self.env_rules, true, tiers, configs, path) {
                 return Some(m);
             }
         }
-        self.evaluate_rules(&self.default_rules, tiers, configs, path)
+        self.evaluate_rules(&self.default_rules, false, tiers, configs, path)
     }
 
     /// The value of the first environment rule, else the first default
@@ -240,9 +243,33 @@ impl Compiled {
             .map(|r| &r.value)
     }
 
+    /// The value an [`EvalMatch`] selected, found again by its position:
+    /// the rule, and the variant when the rule's value is weighted.
+    pub(crate) fn value_at(
+        &self,
+        in_env: bool,
+        rule_index: usize,
+        weighted_index: Option<usize>,
+    ) -> Option<&StoredValue> {
+        let rules = if in_env {
+            &self.env_rules
+        } else {
+            &self.default_rules
+        };
+        let value = &rules.get(rule_index)?.value;
+        match (weighted_index, &value.data) {
+            (None, _) => Some(value),
+            (Some(i), Some(ValueData::WeightedValues(wv))) => {
+                wv.weighted_values.get(i).map(|w| &w.value)
+            }
+            (Some(_), _) => None,
+        }
+    }
+
     fn evaluate_rules<'a>(
         &'a self,
         rules: &'a [CompiledRule],
+        in_env: bool,
         tiers: &[&Contexts],
         configs: &dyn ConfigSource,
         path: Option<&SegPath<'_>>,
@@ -258,6 +285,7 @@ impl Compiled {
                     return Some(EvalMatch {
                         value: r.value,
                         rule_index,
+                        in_env,
                         reason: EvalReason::Split,
                         weighted_index: Some(r.index),
                         missing_hash_property: r
@@ -278,6 +306,7 @@ impl Compiled {
         Some(EvalMatch {
             value: &rule.value,
             rule_index,
+            in_env,
             reason,
             weighted_index: None,
             missing_hash_property: None,

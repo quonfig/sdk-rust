@@ -2,8 +2,8 @@
 //!
 //! This crate is under construction. So far a [`Client`] can load a local
 //! workspace (datadir mode) and evaluate it through the typed getters,
-//! decrypting qf1 secrets on read; delivery and telemetry come in later
-//! milestones of the Quonfig
+//! decrypting qf1 secrets on read, and send telemetry when given an SDK
+//! key; delivery comes in a later milestone of the Quonfig
 //! project plan `plans/2026-12-15-sdk-rust.md`.
 
 // Internal building blocks for the client. Some are wired up by later
@@ -29,6 +29,7 @@ mod getters;
 mod gofmt;
 #[allow(dead_code)]
 mod goparse;
+mod http;
 #[allow(dead_code)]
 mod jsonde;
 mod qf1;
@@ -38,6 +39,9 @@ mod resolve;
 mod runtime;
 #[allow(dead_code)]
 mod sync;
+mod telemetry;
+#[cfg(feature = "test-hooks")]
+mod test_stub;
 #[allow(dead_code)]
 mod wait;
 #[allow(dead_code)]
@@ -51,6 +55,7 @@ pub use details::{
 };
 pub use error::BuildError;
 pub use qf1::Qf1ErrorClass;
+pub use telemetry::ContextTelemetryMode;
 
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
@@ -60,15 +65,8 @@ mod testitd;
 #[cfg(test)]
 mod testlog;
 
-// The approved runtime dependencies (plan section 4, D1) are pinned in
-// milestone 1, ahead of the milestones that first use them. Remove each line
-// when its crate gains a real use.
-use md5 as _;
-use reqwest as _;
-
 /// The value of the `X-Quonfig-SDK-Version` header on every request
 /// (plan section 6.2).
-#[allow(dead_code)]
 pub(crate) const SDK_VERSION_HEADER: &str = concat!("rust-", env!("CARGO_PKG_VERSION"));
 
 #[cfg(test)]

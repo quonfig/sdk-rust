@@ -1,8 +1,8 @@
 # ITD eval cases the runner does not support yet (plan section 8).
 # One case ID per line: <file stem>/<sanitized case name>. The list only
 # shrinks: the eval/pending-list trial fails if an entry passes or names no
-# case. The milestone 8 entries need delivery mode; everything else must be
-# gone by the end of milestone 6.
+# case. The milestone 8 entries need delivery mode; the milestone 4
+# holdovers wait on a decision.
 
 # Milestone 4 holdovers: ITD cases that conflict with the plan or with
 # sdk-go, waiting on a decision (see the M4 pull request). (3)
@@ -14,38 +14,6 @@ openfeature/multi_component_duration_via_resolvestringvalue_returns_stored_iso_s
 #   with targeting rules; sdk-go reports TARGETING_MATCH (runtime_eval.go).
 openfeature/dot_notation_of_context_routes_to_targeting_rule_no_match
 
-# Milestone 6: telemetry (post) (31)
-post/example_contexts_without_key_are_not_reported
-post/reports_context_shape_aggregation
-post/reports_evaluation_summary
-post/reports_example_contexts
-telemetry/confidential_env_var_provided_value_is_redacted_in_selectedvalue
-telemetry/confidential_plain_string_is_redacted_in_selectedvalue
-telemetry/confidential_weighted_variant_is_redacted_in_selectedvalue
-telemetry/context_shape_merges_fields_across_multiple_records
-telemetry/empty_context_produces_no_context_telemetry
-telemetry/evaluation_summary_creates_separate_counters_for_different_rules_of_same_config
-telemetry/evaluation_summary_deduplicates_identical_evaluations
-telemetry/evaluation_summary_groups_by_config_key
-telemetry/example_contexts_deduplicates_by_key_value
-telemetry/log_level_evaluations_are_excluded_from_telemetry
-telemetry/non_confidential_env_var_provided_value_is_reported_as_its_resolved_value
-telemetry/qf1_secret_is_redacted_using_the_ciphertext_hash_and_reported_as_a_secret
-telemetry/reason_is_split_for_weighted_value_evaluation
-telemetry/reason_is_split_for_weighted_value_landing_in_bucket_0
-telemetry/reason_is_static_for_config_with_no_targeting_rules
-telemetry/reason_is_static_for_feature_flag_with_only_always_true_rules
-telemetry/reason_is_targeting_match_for_feature_flag_fallthrough_with_targeting_rules
-telemetry/reason_is_targeting_match_when_a_targeting_rule_matches
-telemetry/reason_is_targeting_match_when_config_has_targeting_rules_but_evaluation_falls_through
-telemetry/selectedvalue_wraps_boolean_correctly
-telemetry/selectedvalue_wraps_double_correctly
-telemetry/selectedvalue_wraps_int_correctly
-telemetry/selectedvalue_wraps_string_correctly
-telemetry/selectedvalue_wraps_string_list_correctly
-telemetry/shapes_only_mode_reports_shapes_but_not_examples
-telemetry/telemetry_disabled_emits_nothing
-telemetry/weighted_env_var_variant_is_reported_as_its_resolved_value_with_reason_split
 
 # Milestone 8: delivery mode (init policy, pre-ready reads, delivery environment) (32)
 delivery_environment/config_without_environment_block_falls_back_to_default_in_delivery_mode
