@@ -8,9 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
-// The runner drives the crate from milestone 3a; the dependency (with the
-// test-hooks seams) is wired now so the build graph is already in place.
-use quonfig as _;
+pub mod eval_cases;
 
 /// The ITD root this run reads.
 pub fn itd_root() -> PathBuf {

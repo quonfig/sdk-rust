@@ -11,18 +11,19 @@ use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwapOption;
 
-use crate::config::{ConfigEnvelope, ConfigResponse, effective_send_to_client_sdk};
+use crate::config::{ConfigEnvelope, effective_send_to_client_sdk};
 use crate::env::BootstrapEnv;
 use crate::error::BuildError;
+use crate::eval::Compiled;
 use crate::sync::lock;
 use crate::workspace::load_workspace_envelope;
 
-/// An installed config set. Readers load it without a lock (plan section
-/// 6.7). Milestone 3a replaces the raw configs with compiled ones.
+/// An installed config set, compiled for evaluation in its environment.
+/// Readers load it without a lock (plan section 6.7).
 #[derive(Debug)]
-#[allow(dead_code)] // read by the evaluator from milestone 3a
+#[allow(dead_code)] // env_id and version are read from milestone 4
 pub(crate) struct Snapshot {
-    pub(crate) configs: HashMap<Box<str>, Arc<ConfigResponse>>,
+    pub(crate) configs: HashMap<Box<str>, Arc<Compiled>>,
     pub(crate) env_id: Box<str>,
     pub(crate) version: Box<str>,
     pub(crate) generation: i64,
@@ -30,16 +31,19 @@ pub(crate) struct Snapshot {
 
 impl Snapshot {
     /// Go `runtimeStore.Update`: one config per key, the last one wins.
+    /// Each config is compiled for the envelope's environment.
     fn from_envelope(envelope: ConfigEnvelope) -> Self {
+        let env_id = envelope.meta.environment;
         let mut configs = HashMap::with_capacity(envelope.configs.len());
         for mut cfg in envelope.configs {
             cfg.send_to_client_sdk =
                 effective_send_to_client_sdk(&cfg.config_type, cfg.send_to_client_sdk);
-            configs.insert(cfg.key.clone().into_boxed_str(), Arc::new(cfg));
+            let key = cfg.key.clone().into_boxed_str();
+            configs.insert(key, Arc::new(Compiled::new(cfg, &env_id)));
         }
         Self {
             configs,
-            env_id: envelope.meta.environment.into_boxed_str(),
+            env_id: env_id.into_boxed_str(),
             version: envelope.meta.version.into_boxed_str(),
             generation: envelope.meta.generation,
         }
@@ -121,7 +125,7 @@ impl Client {
     }
 
     /// The installed snapshot, if any.
-    #[allow(dead_code)] // read by the evaluator from milestone 3a
+    #[cfg_attr(not(feature = "test-hooks"), allow(dead_code))] // read by the getters from milestone 4
     pub(crate) fn snapshot(&self) -> Option<Arc<Snapshot>> {
         self.shared.snapshot.load_full()
     }
