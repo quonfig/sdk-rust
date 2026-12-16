@@ -21,5 +21,17 @@ follows [Semantic Versioning](https://semver.org/).
   detection), weighted values (MurmurHash3 bucketing as sdk-go) and
   ENV_VAR-provided values coerced to the config's type with Go's parsing rules;
   the Quonfig ISO 8601 duration grammar. `ClientBuilder::env_lookup` sets how
-  ENV_VAR values are read (default: the process environment). Typed getters
-  come next.
+  ENV_VAR values are read (default: the process environment).
+- Typed getters with owned returns: `get_string`, `get_int`, `get_float`,
+  `get_bool`, `get_string_list`, `get_duration` and `get_json` return
+  `Result<Option<T>, EvalError>`, and each has a `_or(key, ctx, default)` form
+  that never fails. `is_enabled`, `evaluate_details` (`EvaluationDetails` with
+  `Value`, `Reason`, `ErrorCode`, variant and flag metadata), `should_log` and
+  `should_log_path` (`LogLevel`, `ClientBuilder::logger_key`). Failed reads log
+  one WARN per key; a panic during evaluation returns the default.
+- `Client::with_context` returns a `BoundClient`; `ClientBuilder::global_context`;
+  the `qfg login` dev context (`quonfig-user.email`, on by default, off with
+  `quonfig_user_context(false)` or `QUONFIG_DEV_CONTEXT=false`).
+- `ClientBuilder::on_config_update` runs on a `quonfig-callbacks` thread, in
+  install order; the callback may call getters or `close()`. `Client::close`,
+  `Client::is_ready`, and `Client::downgrade` / `WeakClient`.

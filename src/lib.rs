@@ -1,15 +1,20 @@
 //! Quonfig SDK for Rust: feature flags, live config and dynamic log levels.
 //!
 //! This crate is under construction. So far a [`Client`] can load a local
-//! workspace (datadir mode); evaluation and delivery come in later
-//! milestones of the Quonfig project plan `plans/2026-12-15-sdk-rust.md`.
+//! workspace (datadir mode) and evaluate it through the typed getters;
+//! delivery, secrets and telemetry come in later milestones of the Quonfig
+//! project plan `plans/2026-12-15-sdk-rust.md`.
 
-// Internal building blocks for the client. They are wired up by later
-// milestones, so most of them have no caller yet outside their own tests.
+// Internal building blocks for the client. Some are wired up by later
+// milestones, so they have no caller yet outside their own tests.
+mod bound;
+mod callbacks;
 mod client;
 #[allow(dead_code)]
 mod config;
 mod context;
+mod details;
+mod dev_context;
 #[allow(dead_code)]
 mod duration;
 #[allow(dead_code)]
@@ -17,6 +22,8 @@ mod env;
 mod error;
 #[allow(dead_code)]
 mod eval;
+#[allow(dead_code)]
+mod getters;
 #[allow(dead_code)]
 mod gofmt;
 #[allow(dead_code)]
@@ -34,8 +41,12 @@ mod wait;
 #[allow(dead_code)]
 mod workspace;
 
-pub use client::{Client, ClientBuilder};
+pub use bound::BoundClient;
+pub use client::{Client, ClientBuilder, WeakClient};
 pub use context::{ContextValue, Contexts};
+pub use details::{
+    ErrorCode, EvalError, EvaluationDetails, LogLevel, ParseLogLevelError, Reason, Value, ValueType,
+};
 pub use error::BuildError;
 
 #[cfg(feature = "test-hooks")]

@@ -111,6 +111,21 @@ impl ConfigType {
     }
 }
 
+impl ConfigType {
+    /// The wire name.
+    pub(crate) fn as_str(&self) -> &str {
+        match self {
+            Self::FeatureFlag => "feature_flag",
+            Self::Config => "config",
+            Self::Segment => "segment",
+            Self::LogLevel => "log_level",
+            Self::Schema => "schema",
+            Self::Secret => "secret",
+            Self::Other(s) => s,
+        }
+    }
+}
+
 impl Default for ConfigType {
     fn default() -> Self {
         Self::Other("".into())

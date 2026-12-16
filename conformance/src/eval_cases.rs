@@ -1,11 +1,11 @@
 //! The ITD eval cases (`tests/eval/*.yaml`) and how the runner drives them.
 //!
-//! Until the typed getters land (milestone 4) the runner reads values
-//! through the internal evaluator seam, `quonfig::test_hooks::evaluate`,
-//! and applies a stand-in for the typed-getter contract written in
-//! `tests/eval/get.yaml`. The seam resolves segments, weighted values and
-//! ENV_VAR values; a case's `env_vars` reach the shared client through its
-//! `env_lookup`, never the process environment. Cases the evaluator cannot
+//! Every case reads through the public client API, the way a customer
+//! does: the typed `Result` getters (`get_or_raise`, and `get` with no
+//! default), the `_or` getters (`get` with a default), `is_enabled`,
+//! `evaluate_details`, and bound clients for the `block` context tier. A
+//! case's `env_vars` reach the shared client through its `env_lookup`,
+//! never the process environment. Cases the evaluator cannot
 //! answer yet are listed in `conformance/pending.txt`, which only shrinks
 //! (plan section 8).
 
@@ -14,8 +14,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::OnceLock;
 
-use quonfig::test_hooks::{BootstrapEnv, Evaluation, RawValue, evaluate, parse_duration};
-use quonfig::{Client, ContextValue, Contexts};
+use quonfig::test_hooks::BootstrapEnv;
+use quonfig::{BoundClient, Client, ContextValue, Contexts, EvalError};
 use serde_json::Value;
 
 use crate::{itd_path, read_yaml};
@@ -50,12 +50,17 @@ pub fn load_eval_cases() -> Result<Vec<EvalCase>, String> {
     }
     let mut out = Vec::new();
     for path in files {
-        out.extend(cases_in(&path)?);
+        out.extend(cases_in_file(&path)?);
     }
     Ok(out)
 }
 
-fn cases_in(path: &Path) -> Result<Vec<EvalCase>, String> {
+/// The cases of one suite file, with IDs `<file stem>/<sanitized name>`.
+///
+/// # Errors
+///
+/// When the file does not parse.
+pub fn cases_in_file(path: &Path) -> Result<Vec<EvalCase>, String> {
     let doc = read_yaml(path)?;
     let stem = path
         .file_stem()
@@ -165,26 +170,61 @@ impl Drop for CaseEnvGuard {
     }
 }
 
-/// The shared datadir client every case reads: ITD's
-/// `data/integration-tests` workspace in `Production`, with no bootstrap
-/// variables (sdk-go's `mustPublicClient`), reading ENV_VAR values through
-/// [`case_env_lookup`].
-fn client() -> Result<&'static Client, String> {
+/// The ITD workspace every eval case reads.
+fn workspace_dir() -> Result<std::path::PathBuf, String> {
+    itd_path(&["data", "integration-tests"])
+}
+
+/// A datadir client on the ITD workspace in `Production`, reading ENV_VAR
+/// values through [`case_env_lookup`], with an empty bootstrap environment
+/// (no `HOME`, so no dev context) and the given global context.
+fn datadir_client(global: Option<Contexts>) -> Result<Client, String> {
+    let mut b = Client::builder()
+        .datadir(workspace_dir()?)
+        .environment("Production")
+        .bootstrap_env(BootstrapEnv::from_map(HashMap::new()))
+        .env_lookup(case_env_lookup);
+    if let Some(g) = global {
+        b = b.global_context(g);
+    }
+    b.build().map_err(|e| e.to_string())
+}
+
+/// The shared datadir client of every case with no global context
+/// (sdk-go's `mustPublicClient`).
+///
+/// # Errors
+///
+/// When the ITD workspace does not load.
+pub fn shared_client() -> Result<&'static Client, String> {
     static CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
     CLIENT
-        .get_or_init(|| {
-            let dir = itd_path(&["data", "integration-tests"])?;
-            Client::builder()
-                .datadir(dir)
-                .environment("Production")
-                .bootstrap_env(BootstrapEnv::from_map(HashMap::new()))
-                .env_lookup(case_env_lookup)
-                .build()
-                .map_err(|e| e.to_string())
-        })
+        .get_or_init(|| datadir_client(None))
         .as_ref()
         .map_err(Clone::clone)
 }
+
+/// Runs `f` with the case's `env_vars` visible to the shared client's
+/// `env_lookup` on this thread.
+///
+/// # Errors
+///
+/// When `env_vars` is not a map, or what `f` returns.
+pub fn with_case_env<R>(case: &Value, f: impl FnOnce() -> Result<R, String>) -> Result<R, String> {
+    let _env = CaseEnvGuard::set(&case["env_vars"])?;
+    f()
+}
+
+/// Client overrides that need the delivery transport (milestone 8): init
+/// failure policy, delivery URLs and stub upstreams.
+const DELIVERY_OVERRIDES: &[&str] = &[
+    "on_init_failure",
+    "init_timeout_ms",
+    "api_urls",
+    "api_status",
+    "api_body",
+    "sdk_key",
+];
 
 /// Runs one case.
 ///
@@ -193,15 +233,37 @@ fn client() -> Result<&'static Client, String> {
 /// A message saying how the case failed, or that the runner does not
 /// support it yet.
 pub fn run_case(case: &Value) -> Result<(), String> {
-    let function = case["function"].as_str().unwrap_or_default();
-    if !matches!(function, "get" | "enabled") {
-        return Err(format!("function {function:?} is not supported yet"));
-    }
-    if let Some(over) = case["client_overrides"].as_object() {
-        if let Some(k) = over.keys().find(|k| *k != "on_no_default") {
-            return Err(format!("client_override {k:?} is not supported yet"));
+    let function = case["function"].as_str().unwrap_or("get");
+    let overrides = case["client_overrides"].as_object();
+    if let Some(over) = overrides {
+        if let Some(k) = over
+            .keys()
+            .find(|k| DELIVERY_OVERRIDES.contains(&k.as_str()))
+        {
+            return Err(format!(
+                "client_override {k:?} needs delivery mode (milestone 8)"
+            ));
+        }
+        if let Some(k) = over
+            .keys()
+            .find(|k| !matches!(k.as_str(), "on_no_default" | "datadir" | "environment"))
+        {
+            return Err(format!("client_override {k:?} is not supported"));
         }
     }
+    if case.get("keysets").is_some() {
+        return Err("qf1 keysets need secrets (milestone 5)".into());
+    }
+    if case.get("envelope").is_some() {
+        return Err("a delivery envelope needs delivery mode (milestone 8)".into());
+    }
+    if overrides.is_some_and(|o| o.contains_key("datadir")) {
+        return run_datadir_case(case, function);
+    }
+    if !matches!(function, "get" | "enabled" | "get_or_raise") {
+        return Err(format!("function {function:?} is not supported yet"));
+    }
+
     let _env = CaseEnvGuard::set(&case["env_vars"])?;
     let input = &case["input"];
     let key = input["key"]
@@ -209,7 +271,15 @@ pub fn run_case(case: &Value) -> Result<(), String> {
         .or_else(|| input["flag"].as_str())
         .ok_or("case has no input.key or input.flag")?;
     let tiers = context_tiers(&case["contexts"])?;
-    let refs: Vec<&Contexts> = tiers.iter().collect();
+    let owned;
+    let client = match tiers.global.clone() {
+        Some(g) => {
+            owned = datadir_client(Some(g))?;
+            &owned
+        }
+        None => shared_client()?,
+    };
+    let reader = Reader::new(client, &tiers);
     let expected = &case["expected"];
 
     // ITD shared/repeat.ts: evaluate `repeat` times and compare the set of
@@ -223,9 +293,13 @@ pub fn run_case(case: &Value) -> Result<(), String> {
             .as_array()
             .filter(|v| !v.is_empty())
             .ok_or("repeat needs a non-empty expected.values_seen")?;
+        let ty = if want[0].is_number() { "INT" } else { "STRING" };
         let mut seen: Vec<Value> = Vec::new();
-        for _ in 0..repeat {
-            let got = read(case, function, key, &refs)?;
+        for i in 0..repeat {
+            let got = reader
+                .typed(ty, key)
+                .map_err(|e| format!("evaluation {i}: {e}"))?
+                .ok_or_else(|| format!("evaluation {i} found no value"))?;
             if !seen.iter().any(|v| json_eq(v, &got)) {
                 seen.push(got);
             }
@@ -239,41 +313,246 @@ pub fn run_case(case: &Value) -> Result<(), String> {
         };
     }
 
-    let got = read(case, function, key, &refs)?;
-    let want = if case["type"] == "DURATION" {
+    if function == "enabled" {
+        let got = reader.is_enabled(key);
+        let want = expected["value"] == Value::Bool(true);
+        return if got == want {
+            Ok(())
+        } else {
+            Err(format!("is_enabled = {got}, want {want}"))
+        };
+    }
+
+    let ty = match case["type"].as_str().unwrap_or_default() {
+        "" => infer_type(&expected["value"])?,
+        t => t,
+    };
+
+    if expected["status"] == "raise" {
+        let err_key = expected["error"].as_str().unwrap_or_default();
+        return match reader.typed(ty, key) {
+            Ok(v) => Err(format!("got {v:?}, want error {err_key}")),
+            Err(e) => check_error(&e, err_key, expected),
+        };
+    }
+
+    let want = if ty == "DURATION" {
         expected.get("millis").or_else(|| expected.get("value"))
     } else {
         expected.get("value")
     }
-    .ok_or("case has no expected.value (only value reads are supported yet)")?;
+    .ok_or("case has no expected.value or expected.millis")?;
+
+    let got = match input.get("default") {
+        // The primary form: the caller's default applies.
+        Some(default) => reader.typed_or(ty, key, default)?,
+        // The precise form: no value is null.
+        None => match reader.typed(ty, key) {
+            Ok(Some(v)) => v,
+            Ok(None) | Err(_) => Value::Null,
+        },
+    };
     if json_eq(&got, want) {
         Ok(())
     } else {
-        let eval = evaluate(client()?, key, &refs);
-        Err(format!("got {got}, want {want} (evaluation: {eval:?})"))
+        Err(format!(
+            "got {got}, want {want} (details: {:?})",
+            reader.details(key)
+        ))
     }
 }
 
-/// One read: `enabled`, or a typed `get` with the caller's default (or
-/// null) when there is no value. A duration reads as its milliseconds.
-fn read(case: &Value, function: &str, key: &str, tiers: &[&Contexts]) -> Result<Value, String> {
-    let eval = evaluate(client()?, key, tiers);
-    if function == "enabled" {
-        return Ok(Value::Bool(matches!(
-            &eval,
-            Evaluation::Match(m) if m.value == RawValue::Bool(true)
-        )));
-    }
-    let ty = case["type"].as_str().unwrap_or_default();
-    let ty = if ty.is_empty() {
-        infer_type(&case["expected"]["value"])?
-    } else {
-        ty
+/// Checks a raised error against the YAML `error` key and the message
+/// expectations (ITD `shared/error-mapping.ts`, `message-and-redaction.ts`).
+fn check_error(e: &EvalError, err_key: &str, expected: &Value) -> Result<(), String> {
+    let kind_ok = match err_key {
+        "missing_default" => e.is_not_found(),
+        "missing_env_var" => matches!(e, EvalError::MissingEnvVar { .. }),
+        "unable_to_coerce_env_var" => matches!(e, EvalError::UnableToCoerce { .. }),
+        "type_mismatch" => matches!(e, EvalError::TypeMismatch { .. }),
+        other => return Err(format!("no Rust mapping for expected.error {other:?}")),
     };
-    Ok(match typed_read(&eval, ty)? {
-        Some(v) => v,
-        None => case["input"].get("default").cloned().unwrap_or(Value::Null),
-    })
+    if !kind_ok {
+        return Err(format!("raised {e:?}, want {err_key}"));
+    }
+    let msg = e.to_string();
+    if let Some(sub) = expected["message_contains"].as_str() {
+        if !msg.contains(sub) {
+            return Err(format!("message {msg:?} does not contain {sub:?}"));
+        }
+    }
+    for sub in expected["message_excludes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let sub = sub.as_str().unwrap_or_default();
+        if msg.contains(sub) {
+            return Err(format!("message {msg:?} contains {sub:?}"));
+        }
+    }
+    Ok(())
+}
+
+/// `datadir_environment.yaml` and `datadir_value_type.yaml`: a fresh
+/// datadir client built from the case's overrides, with its `env_vars` as
+/// the bootstrap environment.
+fn run_datadir_case(case: &Value, function: &str) -> Result<(), String> {
+    let over = &case["client_overrides"];
+    let mut vars = HashMap::new();
+    if let Some(map) = case["env_vars"].as_object() {
+        for (k, v) in map {
+            vars.insert(k.clone(), v.as_str().unwrap_or_default().to_owned());
+        }
+    }
+    let mut b = Client::builder()
+        .datadir(workspace_dir()?)
+        .bootstrap_env(BootstrapEnv::from_map(vars));
+    if let Some(env) = over["environment"].as_str() {
+        b = b.environment(env);
+    }
+    let expected = &case["expected"];
+    if function == "init" {
+        let err = match b.build() {
+            Ok(_) => return Err("build succeeded, want an error".into()),
+            Err(e) => e.to_string(),
+        };
+        let want = match expected["error"].as_str() {
+            Some("missing_environment") => "environment".to_owned(),
+            Some("invalid_environment") => over["environment"].as_str().unwrap_or("").to_owned(),
+            other => return Err(format!("unsupported init error {other:?}")),
+        };
+        return if err.contains(&want) {
+            Ok(())
+        } else {
+            Err(format!("build error {err:?} does not mention {want:?}"))
+        };
+    }
+    let client = b.build().map_err(|e| e.to_string())?;
+    let key = case["input"]["key"]
+        .as_str()
+        .ok_or("case has no input.key")?;
+    let ty = case["type"].as_str().unwrap_or("STRING");
+    let no_tiers = Tiers::default();
+    let reader = Reader::new(&client, &no_tiers);
+    let got = reader
+        .typed(ty, key)
+        .map_err(|e| e.to_string())?
+        .ok_or("no value")?;
+    let want = &expected["value"];
+    if !json_eq(&got, want) {
+        return Err(format!("got {got}, want {want}"));
+    }
+    // raw_value_type: number. The stored value is a number, not a string.
+    if expected["raw_value_type"] == "number" {
+        match client.evaluate_details(key, None).value() {
+            Some(quonfig::Value::Int(_) | quonfig::Value::Double(_)) => {}
+            other => return Err(format!("raw value {other:?}, want a number")),
+        }
+    }
+    Ok(())
+}
+
+/// Reads through the public API with the case's tiers fed the way a
+/// customer feeds them (ITD `go.ts` `getterCallExpr`): the global tier at
+/// construction, the block tier through `with_context`, the local tier as
+/// the per-call context (or a second `with_context` on a bound client).
+struct Reader<'a> {
+    client: &'a Client,
+    bound: Option<BoundClient>,
+    local: Option<&'a Contexts>,
+}
+
+impl<'a> Reader<'a> {
+    fn new(client: &'a Client, tiers: &'a Tiers) -> Self {
+        match &tiers.block {
+            Some(block) => {
+                let mut bound = client.with_context(block.clone());
+                if let Some(local) = &tiers.local {
+                    bound = bound.with_context(local.clone());
+                }
+                Self {
+                    client,
+                    bound: Some(bound),
+                    local: None,
+                }
+            }
+            None => Self {
+                client,
+                bound: None,
+                local: tiers.local.as_ref(),
+            },
+        }
+    }
+
+    fn is_enabled(&self, key: &str) -> bool {
+        match &self.bound {
+            Some(b) => b.is_enabled(key),
+            None => self.client.is_enabled(key, self.local),
+        }
+    }
+
+    fn details(&self, key: &str) -> quonfig::EvaluationDetails {
+        match &self.bound {
+            Some(b) => b.evaluate_details(key),
+            None => self.client.evaluate_details(key, self.local),
+        }
+    }
+
+    /// The `Result` getter for the YAML `type`, as JSON (a duration as its
+    /// milliseconds).
+    fn typed(&self, ty: &str, key: &str) -> Result<Option<Value>, EvalError> {
+        macro_rules! get {
+            ($m:ident) => {
+                match &self.bound {
+                    Some(b) => b.$m(key),
+                    None => self.client.$m(key, self.local),
+                }
+            };
+        }
+        Ok(match ty {
+            "STRING" | "LOG_LEVEL" => get!(get_string)?.map(Value::from),
+            "INT" => get!(get_int)?.map(Value::from),
+            "DOUBLE" => get!(get_float)?.map(Value::from),
+            "BOOLEAN" | "BOOL" => get!(get_bool)?.map(Value::from),
+            "STRING_LIST" => get!(get_string_list)?.map(Value::from),
+            "JSON" => get!(get_json)?,
+            "DURATION" => get!(get_duration)?.map(|d| Value::from(d.as_millis() as u64)),
+            other => panic!("unsupported YAML type {other}"),
+        })
+    }
+
+    /// The `_or` getter for the YAML `type` with the case's default.
+    fn typed_or(&self, ty: &str, key: &str, default: &Value) -> Result<Value, String> {
+        macro_rules! get_or {
+            ($m:ident, $d:expr) => {
+                match &self.bound {
+                    Some(b) => b.$m(key, $d),
+                    None => self.client.$m(key, self.local, $d),
+                }
+            };
+        }
+        let bad = || format!("default {default} does not fit type {ty}");
+        Ok(match ty {
+            "STRING" | "LOG_LEVEL" => {
+                get_or!(get_string_or, default.as_str().ok_or_else(bad)?).into()
+            }
+            "INT" => get_or!(get_int_or, default.as_i64().ok_or_else(bad)?).into(),
+            "DOUBLE" => get_or!(get_float_or, default.as_f64().ok_or_else(bad)?).into(),
+            "BOOLEAN" | "BOOL" => get_or!(get_bool_or, default.as_bool().ok_or_else(bad)?).into(),
+            "STRING_LIST" => {
+                let d: Vec<String> = serde_json::from_value(default.clone()).map_err(|_| bad())?;
+                get_or!(get_string_list_or, d).into()
+            }
+            "JSON" => get_or!(get_json_or, default.clone()),
+            "DURATION" => {
+                let ms = default.as_u64().ok_or_else(bad)?;
+                let d = get_or!(get_duration_or, std::time::Duration::from_millis(ms));
+                Value::from(d.as_millis() as u64)
+            }
+            other => return Err(format!("unsupported YAML type {other}")),
+        })
+    }
 }
 
 /// go.ts `goGetterFor` with no `type`: pick the getter from the value.
@@ -289,56 +568,26 @@ fn infer_type(v: &Value) -> Result<&'static str, String> {
     }
 }
 
-/// A stand-in for the typed getters of milestone 4, per the contract in
-/// `tests/eval/get.yaml`: no string coercion, int to double always, double
-/// to int only when whole and within +/-(2^53-1), a duration only from a
-/// valid stored or ENV_VAR duration. `None` is "no value" (missing key, no
-/// match, wrong type, unset or uncoercible ENV_VAR), where the caller's
-/// default applies.
-fn typed_read(eval: &Evaluation, ty: &str) -> Result<Option<Value>, String> {
-    let Evaluation::Match(m) = eval else {
-        return Ok(None);
-    };
-    const MAX_SAFE: f64 = 9_007_199_254_740_991.0;
-    Ok(match (ty, &m.value) {
-        ("STRING" | "LOG_LEVEL", RawValue::String(s))
-            if matches!(m.value_type.as_str(), "string" | "log_level") =>
-        {
-            Some(s.clone().into())
-        }
-        ("INT", RawValue::Int(i)) => Some((*i).into()),
-        ("INT", RawValue::Double(f)) if f.fract() == 0.0 && f.abs() <= MAX_SAFE => {
-            Some((*f as i64).into())
-        }
-        ("DOUBLE", RawValue::Double(f)) => Some((*f).into()),
-        ("DOUBLE", RawValue::Int(i)) => Some((*i as f64).into()),
-        ("BOOLEAN" | "BOOL", RawValue::Bool(b)) => Some((*b).into()),
-        ("STRING_LIST", RawValue::StringList(l)) => Some(l.clone().into()),
-        ("JSON", RawValue::Json(v)) if m.value_type == "json" => Some(v.clone()),
-        // A malformed duration is a getter error: the default applies.
-        ("DURATION", RawValue::String(s)) if m.value_type == "duration" => {
-            parse_duration(s).map(|d| Value::from(d.as_millis() as u64))
-        }
-        (_, RawValue::Unresolved) => {
-            return Err(format!("a {} value did not resolve", m.value_type));
-        }
-        (_, RawValue::Unparsed(_)) => {
-            return Err("a malformed stored value is a getter error (milestone 4)".into());
-        }
-        _ => None,
-    })
+/// A case's context tiers. An absent or empty tier is `None` (go.ts
+/// `nonEmptyTier`).
+#[derive(Debug, Default)]
+pub struct Tiers {
+    /// The client's global context.
+    pub global: Option<Contexts>,
+    /// The bound (`with_context`) tier.
+    pub block: Option<Contexts>,
+    /// The per-call tier.
+    pub local: Option<Contexts>,
 }
 
-/// The `global`, `block` and `local` tiers, oldest first. An absent or
-/// empty tier is skipped (go.ts `nonEmptyTier`).
-fn context_tiers(contexts: &Value) -> Result<Vec<Contexts>, String> {
-    let mut tiers = Vec::new();
-    for name in ["global", "block", "local"] {
+/// Parses the case's `global`, `block` and `local` tiers.
+fn context_tiers(contexts: &Value) -> Result<Tiers, String> {
+    let tier = |name: &str| -> Result<Option<Contexts>, String> {
         let Some(tier) = contexts.get(name).and_then(Value::as_object) else {
-            continue;
+            return Ok(None);
         };
         if tier.is_empty() {
-            continue;
+            return Ok(None);
         }
         let mut c = Contexts::new();
         for (ctx_name, props) in tier {
@@ -351,9 +600,13 @@ fn context_tiers(contexts: &Value) -> Result<Vec<Contexts>, String> {
                 .collect::<Result<_, String>>()?;
             c = c.with(ctx_name.clone(), props);
         }
-        tiers.push(c);
-    }
-    Ok(tiers)
+        Ok(Some(c))
+    };
+    Ok(Tiers {
+        global: tier("global")?,
+        block: tier("block")?,
+        local: tier("local")?,
+    })
 }
 
 fn context_value(v: &Value) -> Result<ContextValue, String> {

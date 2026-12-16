@@ -8,12 +8,11 @@
 
 use libtest_mimic::{Arguments, Failed, Trial};
 use quonfig::test_hooks::{parse_duration, regex_compiles, regex_is_match};
-use quonfig_conformance::eval_cases::{load_eval_cases, pending_ids, run_case};
+use quonfig_conformance::eval_cases::{
+    EvalCase, load_eval_cases, pending_ids, run_case, shared_client, with_case_env,
+};
+use quonfig_conformance::openfeature::{load_openfeature_cases, run_openfeature_case};
 use quonfig_conformance::{eval_case_count, itd_path, read_yaml, repo_root};
-
-/// Suite files only parsed so far (run by a later milestone), relative to
-/// the ITD root.
-const YAML_SUITES: &[&str] = &["tests/openfeature/openfeature.yaml"];
 
 /// `tests/duration/grammar.yaml`: every `valid` value parses to exactly its
 /// `millis`, every `invalid` value is rejected.
@@ -96,6 +95,17 @@ fn regex_dialect() -> Result<(), Failed> {
     }
 }
 
+/// Runs an eval case, or an OpenFeature case (ID `openfeature/...`) on the
+/// shared client.
+fn run_any(c: &EvalCase) -> Result<(), String> {
+    if c.id.starts_with("openfeature/") {
+        let client = shared_client()?;
+        with_case_env(&c.case, || run_openfeature_case(client, &c.case))
+    } else {
+        run_case(&c.case)
+    }
+}
+
 fn eval_trials(trials: &mut Vec<Trial>) -> Result<(), String> {
     let cases = load_eval_cases()?;
     let pending_path = repo_root().join("conformance").join("pending.txt");
@@ -120,10 +130,18 @@ fn eval_trials(trials: &mut Vec<Trial>) -> Result<(), String> {
             cases.len()
         ));
     }
+    // The OpenFeature provider cases run alongside, under their own IDs.
+    let of_cases = load_openfeature_cases()?;
+    if of_cases.is_empty() {
+        return Err("no cases in tests/openfeature/openfeature.yaml".into());
+    }
+    let mut cases = cases;
+    cases.extend(of_cases);
+    let ids: std::collections::BTreeSet<String> = cases.iter().map(|c| c.id.clone()).collect();
 
     let unknown: Vec<String> = pending
         .iter()
-        .filter(|id| !ids.contains(id.as_str()))
+        .filter(|id| !ids.contains(*id))
         .cloned()
         .collect();
     let pending_cases: Vec<_> = cases
@@ -137,7 +155,7 @@ fn eval_trials(trials: &mut Vec<Trial>) -> Result<(), String> {
             .map(|id| format!("{id}: not an ITD case"))
             .collect();
         for c in &pending_cases {
-            if run_case(&c.case).is_ok() {
+            if run_any(c).is_ok() {
                 problems.push(format!(
                     "{}: passes now; remove it from conformance/pending.txt",
                     c.id
@@ -155,8 +173,7 @@ fn eval_trials(trials: &mut Vec<Trial>) -> Result<(), String> {
         let ignored = pending.contains(&c.id);
         let name = format!("eval/{}", c.id);
         trials.push(
-            Trial::test(name, move || run_case(&c.case).map_err(Failed::from))
-                .with_ignored_flag(ignored),
+            Trial::test(name, move || run_any(&c).map_err(Failed::from)).with_ignored_flag(ignored),
         );
     }
     Ok(())
@@ -172,15 +189,6 @@ fn main() {
 
     trials.push(Trial::test("tests/duration/grammar.yaml", duration_grammar));
     trials.push(Trial::test("tests/regex/dialect.yaml", regex_dialect));
-
-    for rel in YAML_SUITES {
-        let parts: Vec<&str> = rel.split('/').collect();
-        trials.push(Trial::test(*rel, move || {
-            let path = itd_path(&parts)?;
-            read_yaml(&path)?;
-            Ok(())
-        }));
-    }
 
     trials.push(Trial::test("tests/secrets/qf1-vectors.json", || {
         let path = itd_path(&["tests", "secrets", "qf1-vectors.json"])?;
