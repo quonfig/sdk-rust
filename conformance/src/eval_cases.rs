@@ -128,7 +128,7 @@ thread_local! {
 
 /// The shared client's `env_lookup`: the case's `env_vars`, then the
 /// harness variables.
-fn case_env_lookup(name: &str) -> Option<String> {
+pub(crate) fn case_env_lookup(name: &str) -> Option<String> {
     CASE_ENV
         .with(|env| env.borrow().get(name).cloned())
         .or_else(|| {
@@ -140,7 +140,7 @@ fn case_env_lookup(name: &str) -> Option<String> {
 }
 
 /// Sets the case's `env_vars` for this thread until dropped.
-struct CaseEnvGuard;
+pub(crate) struct CaseEnvGuard;
 
 impl CaseEnvGuard {
     fn set(env_vars: &Value) -> Result<Self, String> {
@@ -150,7 +150,7 @@ impl CaseEnvGuard {
     /// As [`Self::set`], plus the case's `keysets:` (ITD
     /// `generators/src/shared/qf1.ts`): each keyset variable set to the
     /// test keys its labels derive, joined with commas.
-    fn set_with_keysets(env_vars: &Value, keysets: &Value) -> Result<Self, String> {
+    pub(crate) fn set_with_keysets(env_vars: &Value, keysets: &Value) -> Result<Self, String> {
         let guard = Self::set_vars(env_vars)?;
         if keysets.is_null() {
             return Ok(guard);
@@ -226,7 +226,7 @@ pub fn qf1_test_key_entry(label: &str) -> String {
 }
 
 /// The ITD workspace every eval case reads.
-fn workspace_dir() -> Result<std::path::PathBuf, String> {
+pub(crate) fn workspace_dir() -> Result<std::path::PathBuf, String> {
     itd_path(&["data", "integration-tests"])
 }
 
@@ -289,6 +289,9 @@ const DELIVERY_OVERRIDES: &[&str] = &[
 /// support it yet.
 pub fn run_case(case: &Value) -> Result<(), String> {
     let function = case["function"].as_str().unwrap_or("get");
+    if function == "post" {
+        return crate::telemetry_cases::run_post_case(case);
+    }
     let overrides = case["client_overrides"].as_object();
     if let Some(over) = overrides {
         if let Some(k) = over
@@ -634,7 +637,7 @@ pub struct Tiers {
 }
 
 /// Parses the case's `global`, `block` and `local` tiers.
-fn context_tiers(contexts: &Value) -> Result<Tiers, String> {
+pub(crate) fn context_tiers(contexts: &Value) -> Result<Tiers, String> {
     let tier = |name: &str| -> Result<Option<Contexts>, String> {
         let Some(tier) = contexts.get(name).and_then(Value::as_object) else {
             return Ok(None);
@@ -662,7 +665,7 @@ fn context_tiers(contexts: &Value) -> Result<Tiers, String> {
     })
 }
 
-fn context_value(v: &Value) -> Result<ContextValue, String> {
+pub(crate) fn context_value(v: &Value) -> Result<ContextValue, String> {
     Ok(match v {
         Value::Null => ContextValue::Null,
         Value::Bool(b) => ContextValue::Bool(*b),

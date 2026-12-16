@@ -178,7 +178,7 @@ impl Diagnostics {
                 std::time::Instant::now() < deadline,
                 "recorded telemetry never reached the aggregators"
             );
-            std::thread::sleep(Duration::from_millis(1));
+            std::thread::sleep(Duration::from_micros(20));
         }
     }
 

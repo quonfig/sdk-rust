@@ -152,6 +152,49 @@ fn should_log_and_scalar_reads_do_not_allocate() {
     assert_eq!(n, 0.0, "get_float on a missing key allocated");
 }
 
+/// The bench client with telemetry at its defaults (summaries and
+/// periodic example contexts) against a local stub. The plan's second
+/// gate: a repeated context skips the telemetry record (Go
+/// `TestLogLevelLookupAllocationsWithTelemetry`, ceiling 8 there).
+#[test]
+fn reads_with_telemetry_on_stay_under_the_ceiling() {
+    let stub = quonfig::test_hooks::TelemetryStub::start();
+    let dir = itd_path(&["bench", "workspace"]).expect("ITD bench workspace");
+    let client = Client::builder()
+        .bootstrap_env(quonfig::test_hooks::BootstrapEnv::from_map(
+            std::collections::HashMap::new(),
+        ))
+        .sdk_key("alloc-gate-key")
+        .telemetry_url(stub.url())
+        .telemetry_sync_interval(std::time::Duration::from_secs(3600))
+        .datadir(dir)
+        .environment("Production")
+        .global_context(Contexts::new().with("app", [("key", "api"), ("role", "primary")]))
+        .build()
+        .expect("bench client");
+    let diag = client.diagnostics().expect("telemetry is on");
+    let flag = request(200, "GET", "configs");
+    for (id, ctx) in cases() {
+        // First sight of a context records it; wait until the telemetry
+        // task has taken it in, then every repeat skips the record.
+        let _ = client.get_string("log-level.app", Some(&ctx));
+        let _ = client.get_bool_or("bench.flag.static", Some(&ctx), false);
+        diag.wait_telemetry_recorded();
+        let n = allocs_per_op(|| client.get_string_or("log-level.app", Some(&ctx), "INFO"));
+        assert!(n <= 3.0, "case {id}: {n} allocations per get_string");
+        let n = allocs_per_op(|| client.should_log("log-level.app", LogLevel::Info, Some(&ctx)));
+        assert_eq!(n, 0.0, "case {id}: should_log allocated");
+    }
+    let _ = client.get_bool_or("bench.flag.static", Some(&flag), false);
+    diag.wait_telemetry_recorded();
+    // An evaluation summary is one queue send of shared data.
+    let n = allocs_per_op(|| client.get_bool_or("bench.flag.static", Some(&flag), false));
+    assert_eq!(n, 0.0, "get_bool allocated with telemetry on");
+    let n = allocs_per_op(|| client.is_enabled("bench.flag.targeted", Some(&flag)));
+    assert_eq!(n, 0.0, "is_enabled allocated with telemetry on");
+    client.close();
+}
+
 #[test]
 fn the_counter_counts() {
     let n = allocs_per_op(|| String::from("x"));

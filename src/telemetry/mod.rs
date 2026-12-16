@@ -278,6 +278,15 @@ impl Recorder {
         self.enqueue(Item::Context { set, fingerprint });
     }
 
+    /// Whether a read with `tiers` would skip the context record now.
+    #[cfg(all(test, feature = "test-hooks"))]
+    pub(crate) fn would_skip(&self, tiers: &[&Contexts]) -> bool {
+        match self.seeds.fingerprint(tiers, self.examples) {
+            (Some(fp), _) => self.context_recorded(fp),
+            (None, _) => false,
+        }
+    }
+
     /// Whether recording a context with this fingerprint now would change
     /// nothing. No pending context record means every earlier record has
     /// been aggregated and published, so a hit is exact.

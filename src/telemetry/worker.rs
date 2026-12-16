@@ -105,8 +105,9 @@ pub(crate) struct Worker {
     draining: bool,
     /// The POST in flight and the batch it carries.
     post: Option<(u64, JoinHandle<PostResult>)>,
-    /// Flushes waiting for the current drain to end.
-    flush_waiters: Vec<Reply>,
+    /// Flushes waiting for the current drain to end, each answered at its
+    /// 5s deadline at the latest.
+    flush_waiters: Vec<(Instant, Reply)>,
 }
 
 impl Worker {
@@ -174,6 +175,8 @@ impl Worker {
         let _ = started.send(());
         let rec = Arc::clone(&self.rec);
         loop {
+            let (flush_at, flush_waiting) =
+                (self.next_flush_deadline(), !self.flush_waiters.is_empty());
             tokio::select! {
                 () = rec.notify.notified() => self.drain_queue(),
                 _ = ticker.tick() => self.tick().await,
@@ -181,6 +184,17 @@ impl Worker {
                     let (id, _) = self.post.take().expect("guarded");
                     let r = r.unwrap_or_else(|e| PostResult::Failed(format!("network error: {e}")));
                     self.on_post(id, r);
+                }
+                () = tokio::time::sleep_until(flush_at), if flush_waiting => {
+                    // The drain goes on; the caller stops waiting.
+                    let now = Instant::now();
+                    let (due, rest) = std::mem::take(&mut self.flush_waiters)
+                        .into_iter()
+                        .partition::<Vec<_>, _>(|(at, _)| *at <= now);
+                    self.flush_waiters = rest;
+                    for (_, w) in due {
+                        w.send();
+                    }
                 }
                 cmd = commands.recv() => match cmd {
                     Some(Command::Flush(reply)) => self.flush(reply).await,
@@ -207,6 +221,14 @@ impl Worker {
                 },
             }
         }
+    }
+
+    fn next_flush_deadline(&self) -> Instant {
+        self.flush_waiters
+            .iter()
+            .map(|(at, _)| *at)
+            .min()
+            .unwrap_or_else(Instant::now)
     }
 
     /// Moves every queued record into the aggregators, publishes the
@@ -360,7 +382,8 @@ impl Worker {
         if let Some(body) = self.serialize_window().await {
             self.queue.append(body);
         }
-        self.flush_waiters.push(reply);
+        self.flush_waiters
+            .push((Instant::now() + SHUTDOWN_FLUSH_DEADLINE, reply));
         if !self.draining {
             self.draining = true;
             self.send_next();
@@ -380,7 +403,7 @@ impl Worker {
     fn end_drain(&mut self) {
         self.queue.drop_oversize();
         self.draining = false;
-        for w in self.flush_waiters.drain(..) {
+        for (_, w) in self.flush_waiters.drain(..) {
             w.send();
         }
     }

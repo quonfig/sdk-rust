@@ -522,17 +522,17 @@ struct TelemetrySettings {
     max_retained_batches: Option<usize>,
     max_retained_bytes: Option<usize>,
     max_retained_age: Option<Duration>,
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(feature = "test-hooks")]
     hooks: TelemetryTestHooks,
 }
 
 /// Test seams for telemetry (plan section 5.1); not covered by semver.
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(feature = "test-hooks")]
 #[derive(Default)]
 pub(crate) struct TelemetryTestHooks {
     pub(crate) paused_clock: bool,
     pub(crate) timeout: Option<Duration>,
-    pub(crate) log: Option<Arc<Mutex<Vec<(log::Level, String)>>>>,
+    pub(crate) log: Option<crate::telemetry::transport::LogSink>,
     pub(crate) disable_context_dedupe: bool,
     pub(crate) example_now: Option<crate::telemetry::aggregators::Now>,
 }
@@ -613,13 +613,10 @@ impl TelemetrySettings {
         o.max_retained_age = self.max_retained_age.unwrap_or(o.max_retained_age);
         #[allow(unused_mut)]
         let mut rt = RuntimeOptions::default();
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(feature = "test-hooks")]
         {
             let h = self.hooks;
-            #[cfg(feature = "test-hooks")]
-            {
-                rt.paused_clock = h.paused_clock;
-            }
+            rt.paused_clock = h.paused_clock;
             if let Some(t) = h.timeout {
                 o.timeout = t;
             }
@@ -821,7 +818,7 @@ impl ClientBuilder {
         self
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "test-hooks"))]
     pub(crate) fn with_telemetry_hooks(mut self, hooks: TelemetryTestHooks) -> Self {
         self.telemetry.hooks = hooks;
         self

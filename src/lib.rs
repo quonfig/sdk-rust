@@ -40,7 +40,7 @@ mod runtime;
 #[allow(dead_code)]
 mod sync;
 mod telemetry;
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(feature = "test-hooks")]
 mod test_stub;
 #[allow(dead_code)]
 mod wait;

@@ -64,6 +64,10 @@ impl Harness {
     }
 
     fn with(f: impl FnOnce(ClientBuilder) -> ClientBuilder) -> Self {
+        Self::with_dedupe(true, f)
+    }
+
+    fn with_dedupe(dedupe: bool, f: impl FnOnce(ClientBuilder) -> ClientBuilder) -> Self {
         let stub = TelemetryStub::start();
         let logs: Logs = Arc::default();
         let dir = workspace();
@@ -77,6 +81,7 @@ impl Harness {
             .with_telemetry_hooks(TelemetryTestHooks {
                 paused_clock: true,
                 log: Some(Arc::clone(&logs)),
+                disable_context_dedupe: !dedupe,
                 ..TelemetryTestHooks::default()
             });
         let client = f(b).build().expect("build");
@@ -804,4 +809,304 @@ fn telemetry_needs_a_key_and_something_to_collect() {
     // Without telemetry, flush and close are no-ops.
     none.flush();
     none.close();
+}
+
+// --- Context dedupe (Go telemetry_context_dedupe_test.go) -----------------
+
+/// A body reduced to what two clients must agree on: no instance hash or
+/// wall-clock fields, every array sorted.
+fn canonical(body: &Json) -> String {
+    fn norm(v: &Json) -> Json {
+        match v {
+            Json::Object(m) => Json::Object(
+                m.iter()
+                    .filter(|(k, _)| {
+                        !["instanceHash", "start", "end", "timestamp"].contains(&k.as_str())
+                    })
+                    .map(|(k, v)| (k.clone(), norm(v)))
+                    .collect(),
+            ),
+            Json::Array(a) => {
+                let mut items: Vec<Json> = a.iter().map(norm).collect();
+                items.sort_by_key(|x| x.to_string());
+                Json::Array(items)
+            }
+            other => other.clone(),
+        }
+    }
+    norm(body).to_string()
+}
+
+fn global() -> Contexts {
+    Contexts::new()
+        .with("app", [("key", "api"), ("role", "primary")])
+        .with("org", [("key", "acme"), ("tier", "pro")])
+}
+
+/// A random context set over a small pool of names, fields and values,
+/// so repeats, retyped fields and identity changes all happen.
+fn random_contexts(r: &mut fastrand::Rng) -> Contexts {
+    use crate::ContextValue as V;
+    let mut c = Contexts::new();
+    for name in ["user", "team", "device", "request", "org"] {
+        if r.u8(..3) != 0 {
+            continue;
+        }
+        let mut props: Vec<(String, V)> = Vec::new();
+        for field in ["key", "trackingId", "plan", "age", "score", "beta", "tags"] {
+            if r.bool() {
+                continue;
+            }
+            let v = match r.u8(..7) {
+                0 => V::from(["u1", "u2", "u3", ""][r.usize(..4)]),
+                1 => V::from(r.i64(0..3)),
+                2 => V::from([1.5, 2.5][r.usize(..2)]),
+                3 => V::from(r.bool()),
+                4 => V::from(vec!["a", "b"]),
+                5 => V::Null,
+                _ => V::from(["free", "pro"][r.usize(..2)]),
+            };
+            props.push((field.to_owned(), v));
+        }
+        c = c.with(name, props);
+    }
+    c
+}
+
+#[test]
+fn context_dedupe_matches_always_recording() {
+    for mode in [
+        ContextTelemetryMode::PeriodicExample,
+        ContextTelemetryMode::Shapes,
+    ] {
+        let mk = |dedupe| {
+            Harness::with_dedupe(dedupe, |b| {
+                b.context_telemetry_mode(mode)
+                    .global_context(global())
+                    .telemetry_sync_interval(Duration::from_secs(3600))
+            })
+        };
+        let (deduped, always) = (mk(true), mk(false));
+        let rec = deduped.client.shared().telemetry.clone().unwrap();
+        let base = deduped.client.shared().base_context.clone();
+        let mut r = fastrand::Rng::with_seed(7);
+        let plain: Vec<Contexts> = (0..12)
+            .map(|i| {
+                Contexts::new()
+                    .with(
+                        "user",
+                        [
+                            ("key", crate::ContextValue::from(["u1", "u2", "u3"][i % 3])),
+                            ("plan", ["free", "pro"][i % 2].into()),
+                            ("age", (20 + (i % 4) as i64).into()),
+                        ],
+                    )
+                    .with(
+                        "request",
+                        [
+                            ("status", crate::ContextValue::from([200, 204, 500][i % 3])),
+                            ("method", "GET".into()),
+                            ("tags", vec!["a"].into()),
+                        ],
+                    )
+            })
+            .collect();
+        let (mut skipped, mut windows) = (0, 0);
+        for n in 0..3000 {
+            let key = format!("cfg-{:02}", r.usize(..FIXTURE_CONFIGS));
+            let ctx = if r.f64() < 0.6 {
+                plain[r.usize(..plain.len())].clone()
+            } else {
+                random_contexts(&mut r)
+            };
+            if rec.would_skip(&[&base, &ctx]) {
+                skipped += 1;
+            }
+            for h in [&deduped, &always] {
+                if n % 2 == 0 {
+                    let _ = h.client.evaluate_details(&key, Some(&ctx));
+                } else {
+                    let _ = h.client.get_string(&key, Some(&ctx));
+                }
+                h.diag.wait_telemetry_recorded();
+            }
+            if n % 400 == 399 {
+                deduped.tick();
+                always.tick();
+                windows += 1;
+                let got = canonical(&deduped.body(windows - 1));
+                let want = canonical(&always.body(windows - 1));
+                assert_eq!(got, want, "{mode:?} window {windows} differs");
+            }
+        }
+        assert!(
+            skipped >= 500,
+            "{mode:?}: only {skipped} of 3000 reads skipped; the comparison is close to vacuous"
+        );
+    }
+}
+
+#[test]
+fn context_skip_lifecycle() {
+    let h = Harness::with(|b| {
+        b.global_context(global())
+            .telemetry_sync_interval(Duration::from_secs(3600))
+    });
+    let rec = h.client.shared().telemetry.clone().unwrap();
+    let base = h.client.shared().base_context.clone();
+    let ctx = Contexts::new().with(
+        "request",
+        [
+            ("status", crate::ContextValue::from(204)),
+            ("method", "OPTIONS".into()),
+            ("route", "configs".into()),
+        ],
+    );
+    let read = || {
+        assert!(matches!(
+            h.client.get_string("cfg-00", Some(&ctx)),
+            Ok(Some(_))
+        ));
+        h.diag.wait_telemetry_recorded();
+    };
+    assert!(
+        !rec.would_skip(&[&base, &ctx]),
+        "recorded before the first read"
+    );
+    read();
+    assert!(
+        rec.would_skip(&[&base, &ctx]),
+        "not recorded after the first read"
+    );
+    for _ in 0..100 {
+        read();
+    }
+    for window in 1..=3 {
+        h.tick();
+        let body = h.body(window - 1);
+        let names: BTreeSet<&str> = body["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["contextShapes"]["shapes"].as_array())
+            .flatten()
+            .filter_map(|s| s["name"].as_str())
+            .collect();
+        for n in ["request", "app", "org"] {
+            assert!(names.contains(n), "window {window} misses {n}: {body}");
+        }
+        assert!(
+            !rec.would_skip(&[&base, &ctx]),
+            "window {window}: still recorded right after the flush"
+        );
+        for _ in 0..20 {
+            read();
+        }
+    }
+}
+
+#[test]
+fn context_skip_survives_queued_summaries() {
+    let h = Harness::with(|b| b.telemetry_sync_interval(Duration::from_secs(3600)));
+    let rec = h.client.shared().telemetry.clone().unwrap();
+    let base = h.client.shared().base_context.clone();
+    let ctx = Contexts::new().with("user", [("key", "u1"), ("plan", "pro")]);
+    let _ = h.client.get_string("cfg-00", Some(&ctx));
+    h.diag.wait_telemetry_recorded();
+    let mut skipped = 0;
+    for n in 0..2000 {
+        if rec.would_skip(&[&base, &ctx]) {
+            skipped += 1;
+        }
+        let _ = h
+            .client
+            .evaluate_details(&format!("cfg-{:02}", n % FIXTURE_CONFIGS), Some(&ctx));
+    }
+    assert_eq!(skipped, 2000, "queued summaries held up the skip");
+}
+
+#[test]
+fn flush_waits_at_most_5s() {
+    let h = Harness::new();
+    h.stub.script([StubStep::hang()]);
+    h.record(1);
+    let client = h.client.clone();
+    let flusher = std::thread::spawn(move || client.flush());
+    h.stub.wait_posts(1);
+    assert!(!flusher.is_finished(), "flush() did not wait for its POST");
+    h.diag.advance(5 * SEC);
+    let deadline = std::time::Instant::now() + 2 * SEC;
+    while !flusher.is_finished() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "flush() outlived its 5s"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    flusher.join().unwrap();
+    // The POST is still out; it times out at 15s and the batch is kept.
+    assert!(h.state().post_in_flight);
+    h.advance(10 * SEC);
+    assert_eq!(h.state().retained_count, 1);
+}
+
+#[test]
+fn close_and_flush_inside_on_config_update_do_not_block() {
+    let stub = TelemetryStub::start();
+    let dir = workspace();
+    let weak = Arc::new(Mutex::new(crate::WeakClient::default()));
+    let w = Arc::clone(&weak);
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let c2 = Arc::clone(&calls);
+    let client = Client::builder()
+        .with_bootstrap_env(BootstrapEnv::Map(Arc::new(HashMap::new())))
+        .sdk_key("k")
+        .datadir(dir.path())
+        .environment("Production")
+        .telemetry_url(stub.url())
+        .on_config_update(move || {
+            c2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Some(c) = crate::sync::lock(&w).upgrade() {
+                c.flush();
+                c.close();
+            }
+        })
+        .build()
+        .unwrap();
+    *crate::sync::lock(&weak) = client.downgrade();
+    let _ = client.get_string("cfg-00", None);
+    // A second delivery runs the callback with a live WeakClient.
+    client.install_and_deliver(
+        crate::workspace::load_workspace_envelope(dir.path(), Some("Production"))
+            .unwrap()
+            .envelope,
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    client.close(); // joins what the callback only asked to stop
+    drop(client);
+}
+
+#[test]
+fn dropping_a_telemetry_client_does_not_block() {
+    let stub = TelemetryStub::start();
+    stub.set_default(StubStep::hang());
+    let dir = workspace();
+    let client = Client::builder()
+        .with_bootstrap_env(BootstrapEnv::Map(Arc::new(HashMap::new())))
+        .sdk_key("k")
+        .datadir(dir.path())
+        .environment("Production")
+        .telemetry_url(stub.url())
+        .build()
+        .unwrap();
+    let _ = client.get_string("cfg-00", None);
+    // A flush from a callback-like caller would block; from here it does
+    // not matter: the POST is held by the stub when the client drops.
+    let c = client.clone();
+    let flusher = std::thread::spawn(move || c.flush());
+    stub.wait_posts(1);
+    flusher.join().unwrap(); // answered at its 5s deadline
+    let started = std::time::Instant::now();
+    drop(client);
+    assert!(started.elapsed() < Duration::from_secs(1), "drop blocked");
 }
