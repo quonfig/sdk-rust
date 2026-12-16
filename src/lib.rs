@@ -11,6 +11,8 @@ mod client;
 mod config;
 mod context;
 #[allow(dead_code)]
+mod duration;
+#[allow(dead_code)]
 mod env;
 mod error;
 #[allow(dead_code)]
@@ -21,6 +23,8 @@ mod gofmt;
 mod goparse;
 #[allow(dead_code)]
 mod jsonde;
+#[allow(dead_code)]
+mod resolve;
 #[allow(dead_code)]
 mod runtime;
 #[allow(dead_code)]
@@ -47,7 +51,6 @@ mod testlog;
 // when its crate gains a real use.
 use aes_gcm as _;
 use base64 as _;
-use fastrand as _;
 use hkdf as _;
 use md5 as _;
 use reqwest as _;

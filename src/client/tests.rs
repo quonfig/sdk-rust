@@ -1,9 +1,10 @@
 //! Datadir-mode client tests, ported from sdk-go `workspace_loader_test.go`
 //! (the `NewClient` rows) and the build rules of plan sections 5.1 and 5.2.
 //!
-//! There is no evaluation until milestone 3a, so where Go reads a value
+//! There are no typed getters until milestone 4, so where Go reads a value
 //! through a getter these tests read the installed config's rule for the
-//! selected environment. Milestone 4 switches them to the getters.
+//! selected environment (or evaluate it). Milestone 4 switches them to the
+//! getters.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -340,7 +341,7 @@ fn client_and_builder_are_send_and_sync() {
 
 #[test]
 fn install_never_lowers_a_held_generation() {
-    let shared = Shared::new();
+    let shared = Shared::new(crate::resolve::process_env_lookup());
     let env = |generation| ConfigEnvelope {
         configs: Vec::new(),
         meta: crate::config::Meta {
@@ -355,4 +356,45 @@ fn install_never_lowers_a_held_generation() {
     let state = lock(&shared.install);
     assert_eq!(state.held_generation, 7);
     assert_eq!(state.installs, 3);
+}
+
+// --- env_lookup (plan section 5.1) -----------------------------------------
+
+#[test]
+fn env_lookup_defaults_to_the_process_environment() {
+    let dir = crate::testitd::itd_path(&["data", "integration-tests"]);
+    let client = builder()
+        .datadir(dir)
+        .environment("Production")
+        .build()
+        .unwrap();
+    let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    assert_eq!((client.env_lookup())(var), std::env::var(var).ok());
+}
+
+/// ENV_VAR values read through the caller's lookup, never the bootstrap
+/// seam, and the bootstrap variables never read through the lookup.
+#[test]
+fn env_lookup_reads_env_var_values_only() {
+    let dir = crate::testitd::itd_path(&["data", "integration-tests"]);
+    let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log = Arc::clone(&asked);
+    let client = builder_with_env(&[("QUONFIG_ENVIRONMENT", "Production")])
+        .datadir(dir)
+        .env_lookup(move |name| {
+            lock(&log).push(name.to_owned());
+            (name == "IS_A_NUMBER").then(|| "1234".to_owned())
+        })
+        .build()
+        .unwrap();
+    assert!(lock(&asked).is_empty(), "build read {:?}", lock(&asked));
+
+    let snapshot = client.snapshot().unwrap();
+    let cfg = &snapshot.configs["provided.a.number"];
+    let m = cfg.evaluate_in(&[], &snapshot.configs).unwrap();
+    let v =
+        crate::resolve::resolve_value(m.value, &cfg.key, &cfg.value_type, &**client.env_lookup())
+            .unwrap();
+    assert_eq!(v.data, Some(ValueData::Int(1234)));
+    assert_eq!(*lock(&asked), vec!["IS_A_NUMBER".to_owned()]);
 }

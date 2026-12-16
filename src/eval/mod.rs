@@ -8,19 +8,24 @@
 //! the caller's context tiers; the first rule whose criteria all match
 //! wins.
 //!
-//! Not here yet (milestone 3b): segment resolution for `IN_SEG` /
-//! `NOT_IN_SEG` (a segment reads as missing until then) and weighted
-//! values (returned unresolved until then).
+//! `IN_SEG` / `NOT_IN_SEG` evaluate the referenced segment's default rules
+//! against the same context, through a [`ConfigSource`] (the snapshot's
+//! config map). The keys being evaluated above a segment form a path on the
+//! stack; a reference back into it is a cycle and reads as a missing
+//! segment (Go `evaluateConfig`'s `segPath`, qfg-9dxb.4). A matched
+//! `weighted_values` value is resolved to one variant ([`weighted`]).
 
 pub(crate) mod operators;
 pub(crate) mod regex_go;
 pub(crate) mod rfc3339;
 pub(crate) mod semver;
+pub(crate) mod weighted;
 
-use std::cell::Cell;
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::config::{ConfigResponse, ConfigType, Rule, StoredValue, ValueType};
+use crate::config::{ConfigResponse, ConfigType, Rule, StoredValue, ValueData, ValueType};
 use crate::context::{ContextValue, Contexts, lookup, split_property};
 use operators::Matcher;
 
@@ -40,8 +45,7 @@ pub(crate) enum EvalReason {
     Static,
     /// A rule's criteria matched the context.
     TargetingMatch,
-    /// A weighted value picked a variant (milestone 3b).
-    #[allow(dead_code)]
+    /// A weighted value picked a variant.
     Split,
 }
 
@@ -63,6 +67,55 @@ pub(crate) struct EvalMatch<'a> {
     /// The index of the rule within its rule list (environment or default).
     pub(crate) rule_index: usize,
     pub(crate) reason: EvalReason,
+    /// The chosen variant when the rule's value was weighted (Go
+    /// `IsWeighted` and `WeightedValueIndex`).
+    pub(crate) weighted_index: Option<usize>,
+    /// The weighted value's `hashByPropertyName` when that property was
+    /// missing (or null) in the context, so `""` was hashed (Go
+    /// `MissingHashProperty`).
+    pub(crate) missing_hash_property: Option<&'a str>,
+}
+
+/// Where segment references are looked up (Go `ConfigStoreGetter`).
+pub(crate) trait ConfigSource {
+    /// The compiled config stored under `key`.
+    fn config(&self, key: &str) -> Option<&Compiled>;
+}
+
+impl ConfigSource for HashMap<Box<str>, Arc<Compiled>> {
+    fn config(&self, key: &str) -> Option<&Compiled> {
+        self.get(key).map(|c| &**c)
+    }
+}
+
+/// No configs: every segment reads as missing.
+#[cfg(test)]
+pub(crate) struct NoConfigs;
+
+#[cfg(test)]
+impl ConfigSource for NoConfigs {
+    fn config(&self, _key: &str) -> Option<&Compiled> {
+        None
+    }
+}
+
+/// The keys of the configs being evaluated above the current one through
+/// `IN_SEG` / `NOT_IN_SEG`, innermost first. Lives on the stack, so a
+/// config that never references a segment pays nothing for it.
+#[derive(Clone, Copy)]
+struct SegPath<'p> {
+    key: &'p str,
+    parent: Option<&'p SegPath<'p>>,
+}
+
+fn path_contains(mut path: Option<&SegPath<'_>>, key: &str) -> bool {
+    while let Some(p) = path {
+        if p.key == key {
+            return true;
+        }
+        path = p.parent;
+    }
+    false
 }
 
 /// Where a criterion reads its context value.
@@ -131,11 +184,38 @@ impl Compiled {
     }
 
     /// Evaluates against the context `tiers`, oldest first (each newer tier
-    /// replaces whole named contexts of the older ones). `None` when no
-    /// rule matched.
+    /// replaces whole named contexts of the older ones), looking segments up
+    /// in `configs`. `None` when no rule matched.
+    pub(crate) fn evaluate_in<'a>(
+        &'a self,
+        tiers: &[&Contexts],
+        configs: &dyn ConfigSource,
+    ) -> Option<EvalMatch<'a>> {
+        self.evaluate_path(tiers, configs, None, true)
+    }
+
+    /// [`Self::evaluate_in`] with no other configs: segments read as
+    /// missing.
+    #[cfg(test)]
     pub(crate) fn evaluate<'a>(&'a self, tiers: &[&Contexts]) -> Option<EvalMatch<'a>> {
-        self.evaluate_rules(&self.env_rules, tiers)
-            .or_else(|| self.evaluate_rules(&self.default_rules, tiers))
+        self.evaluate_in(tiers, &NoConfigs)
+    }
+
+    /// Go `evaluateConfig`. A segment is evaluated with no environment, so
+    /// only its default rules apply (`use_env` false).
+    fn evaluate_path<'a>(
+        &'a self,
+        tiers: &[&Contexts],
+        configs: &dyn ConfigSource,
+        path: Option<&SegPath<'_>>,
+        use_env: bool,
+    ) -> Option<EvalMatch<'a>> {
+        if use_env {
+            if let Some(m) = self.evaluate_rules(&self.env_rules, tiers, configs, path) {
+                return Some(m);
+            }
+        }
+        self.evaluate_rules(&self.default_rules, tiers, configs, path)
     }
 
     /// The value of the first environment rule, else the first default
@@ -152,12 +232,29 @@ impl Compiled {
         &'a self,
         rules: &'a [CompiledRule],
         tiers: &[&Contexts],
+        configs: &dyn ConfigSource,
+        path: Option<&SegPath<'_>>,
     ) -> Option<EvalMatch<'a>> {
-        let (rule_index, rule) = rules
-            .iter()
-            .enumerate()
-            .find(|(_, rule)| rule.criteria.iter().all(|c| criterion_matches(c, tiers)))?;
-        // TODO(milestone 3b): resolve a weighted value here (SPLIT).
+        let (rule_index, rule) = rules.iter().enumerate().find(|(_, rule)| {
+            rule.criteria
+                .iter()
+                .all(|c| self.criterion_matches(c, tiers, configs, path))
+        })?;
+        if rule.value.value_type == ValueType::WeightedValues {
+            if let Some(ValueData::WeightedValues(wv)) = &rule.value.data {
+                if let Some(r) = weighted::resolve(wv, &self.key, tiers) {
+                    return Some(EvalMatch {
+                        value: r.value,
+                        rule_index,
+                        reason: EvalReason::Split,
+                        weighted_index: Some(r.index),
+                        missing_hash_property: r
+                            .hash_property_missing
+                            .then_some(wv.hash_by_property_name.as_str()),
+                    });
+                }
+            }
+        }
         let reason = if rule.value.value_type != ValueType::default()
             && rule_index == 0
             && !self.has_targeting_rules
@@ -170,40 +267,64 @@ impl Compiled {
             value: &rule.value,
             rule_index,
             reason,
+            weighted_index: None,
+            missing_hash_property: None,
         })
     }
-}
 
-fn criterion_matches(c: &CompiledCriterion, tiers: &[&Contexts]) -> bool {
-    match &c.property {
-        Property::CurrentTime => {
-            let now = ContextValue::Int(now_millis());
-            c.matcher.matches(Some(&now), missing_segment)
+    fn criterion_matches(
+        &self,
+        c: &CompiledCriterion,
+        tiers: &[&Contexts],
+        configs: &dyn ConfigSource,
+        path: Option<&SegPath<'_>>,
+    ) -> bool {
+        let now;
+        let cv = match &c.property {
+            Property::CurrentTime => {
+                now = ContextValue::Int(now_millis());
+                Some(&now)
+            }
+            Property::Path { context, key } => lookup(tiers, context, key),
+        };
+        c.matcher
+            .matches(cv, |segment| self.segment(segment, tiers, configs, path))
+    }
+
+    /// Go's segment resolver: `Some(member)` for a segment that matched a
+    /// rule, `None` for a missing segment, one with no matching rule, or a
+    /// reference back into the current path (a cycle).
+    fn segment(
+        &self,
+        segment_key: &str,
+        tiers: &[&Contexts],
+        configs: &dyn ConfigSource,
+        path: Option<&SegPath<'_>>,
+    ) -> Option<bool> {
+        if segment_key == &*self.key || path_contains(path, segment_key) {
+            return None;
         }
-        Property::Path { context, key } => c
-            .matcher
-            .matches(lookup(tiers, context, key), missing_segment),
+        let segment = configs.config(segment_key)?;
+        let child = SegPath {
+            key: &self.key,
+            parent: path,
+        };
+        let m = segment.evaluate_path(tiers, configs, Some(&child), false)?;
+        Some(go_bool_value(m.value))
     }
 }
 
-thread_local! {
-    /// Set when an evaluation on this thread reached `IN_SEG` /
-    /// `NOT_IN_SEG`, so the conformance seam can report the case as
-    /// unsupported instead of passing it on the stub's answer.
-    static SEGMENT_REACHED: Cell<bool> = const { Cell::new(false) };
-}
-
-/// Segments resolve in milestone 3b; until then a segment reads as missing
-/// (`IN_SEG` false, `NOT_IN_SEG` true) and the reach is recorded.
-fn missing_segment(_key: &str) -> Option<bool> {
-    SEGMENT_REACHED.with(|r| r.set(true));
-    None
-}
-
-/// Whether an evaluation on this thread reached a segment criterion since
-/// the last call. Removed in milestone 3b.
-pub(crate) fn take_segment_reached() -> bool {
-    SEGMENT_REACHED.with(|r| r.replace(false))
+/// Go `Value.BoolValue`: true only for a decoded boolean `true` (a `bool`
+/// value, or a `json` or unknown-type value that is the JSON `true`).
+fn go_bool_value(v: &StoredValue) -> bool {
+    match &v.data {
+        Some(ValueData::Bool(b)) => *b,
+        Some(
+            ValueData::Json(serde_json::Value::Bool(b))
+            | ValueData::Other(serde_json::Value::Bool(b)),
+        ) => *b,
+        _ => false,
+    }
 }
 
 /// Go `time.Now().UTC().UnixMilli()`.

@@ -15,6 +15,7 @@ use crate::config::{ConfigEnvelope, effective_send_to_client_sdk};
 use crate::env::BootstrapEnv;
 use crate::error::BuildError;
 use crate::eval::Compiled;
+use crate::resolve::{EnvLookup, process_env_lookup};
 use crate::sync::lock;
 use crate::workspace::load_workspace_envelope;
 
@@ -62,13 +63,16 @@ struct InstallState {
 struct Shared {
     snapshot: ArcSwapOption<Snapshot>,
     install: Mutex<InstallState>,
+    /// Reads ENV_VAR-provided values (and, from milestone 5, qf1 keysets).
+    env_lookup: EnvLookup,
 }
 
 impl Shared {
-    fn new() -> Self {
+    fn new(env_lookup: EnvLookup) -> Self {
         Self {
             snapshot: ArcSwapOption::empty(),
             install: Mutex::new(InstallState::default()),
+            env_lookup,
         }
     }
 
@@ -129,6 +133,12 @@ impl Client {
     pub(crate) fn snapshot(&self) -> Option<Arc<Snapshot>> {
         self.shared.snapshot.load_full()
     }
+
+    /// The lookup for ENV_VAR-provided values.
+    #[cfg_attr(not(feature = "test-hooks"), allow(dead_code))] // read by the getters from milestone 4
+    pub(crate) fn env_lookup(&self) -> &EnvLookup {
+        &self.shared.env_lookup
+    }
 }
 
 /// Builds a [`Client`]. See [`Client::builder`].
@@ -137,6 +147,7 @@ pub struct ClientBuilder {
     sdk_key: Option<String>,
     datadir: Option<PathBuf>,
     environment: Option<String>,
+    env_lookup: Option<EnvLookup>,
     bootstrap_env: BootstrapEnv,
 }
 
@@ -148,6 +159,7 @@ impl std::fmt::Debug for ClientBuilder {
             .field("sdk_key", &self.sdk_key.as_ref().map(|_| "<redacted>"))
             .field("datadir", &self.datadir)
             .field("environment", &self.environment)
+            .field("env_lookup", &self.env_lookup.as_ref().map(|_| "<fn>"))
             .field("bootstrap_env", &self.bootstrap_env)
             .finish()
     }
@@ -173,6 +185,18 @@ impl ClientBuilder {
     /// `QUONFIG_ENVIRONMENT` is used. Datadir mode requires one.
     pub fn environment(mut self, environment: impl Into<String>) -> Self {
         self.environment = Some(environment.into());
+        self
+    }
+
+    /// How the client reads the environment variables that ENV_VAR-provided
+    /// config values name (and qf1 keysets). Defaults to the process
+    /// environment (`std::env::var`). It is never used for the SDK's own
+    /// `QUONFIG_*` bootstrap variables. Return `None` for an unset variable.
+    pub fn env_lookup(
+        mut self,
+        lookup: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
+    ) -> Self {
+        self.env_lookup = Some(Arc::new(lookup));
         self
     }
 
@@ -222,7 +246,7 @@ impl ClientBuilder {
         let environment = self.environment.or_else(|| from_env("QUONFIG_ENVIRONMENT"));
         let sdk_key = self.sdk_key.or_else(|| from_env("QUONFIG_BACKEND_SDK_KEY"));
 
-        let shared = Shared::new();
+        let shared = Shared::new(self.env_lookup.unwrap_or_else(process_env_lookup));
 
         if let Some(datadir) = self.datadir {
             let load = load_workspace_envelope(&datadir, environment.as_deref())

@@ -139,9 +139,15 @@ pub enum Evaluation {
     NoMatch,
     /// A rule matched.
     Match(Matched),
-    /// The evaluation reached something the evaluator does not resolve
-    /// yet (segments, until milestone 3b), so its answer is not real.
-    Unsupported(&'static str),
+    /// A rule matched but its value did not resolve: an unset or
+    /// uncoercible ENV_VAR variable.
+    Error {
+        /// The Go sentinel's text: `missing_env_var` or
+        /// `unable_to_coerce_env_var`.
+        kind: &'static str,
+        /// The error text (never the variable's value).
+        message: String,
+    },
 }
 
 /// A matched rule's value, before any typed-getter conversion.
@@ -156,6 +162,11 @@ pub struct Matched {
     pub reason: &'static str,
     /// The index of the matched rule within its rule list.
     pub rule_index: usize,
+    /// The chosen variant of a weighted value.
+    pub weighted_index: Option<usize>,
+    /// The weighted value's hash property, when it was missing from the
+    /// context.
+    pub missing_hash_property: Option<String>,
 }
 
 /// A stored value, as decoded.
@@ -178,13 +189,14 @@ pub enum RawValue {
     Json(serde_json::Value),
     /// A stored `int` or `double` kept raw because it does not parse.
     Unparsed(String),
-    /// A value the evaluator does not resolve yet (`provided`,
-    /// `weighted_values`, `schema`).
+    /// A value the evaluator leaves as it is: a `provided` value whose
+    /// source is not ENV_VAR, an empty `weighted_values` list, a `schema`.
     Unresolved,
 }
 
 /// Evaluates `key` against the context `tiers` (oldest first: global,
-/// bound, per-call), with no typed-getter rules applied.
+/// bound, per-call), resolving segments, weighted values and ENV_VAR
+/// values, with no typed-getter rules applied.
 pub fn evaluate(client: &crate::Client, key: &str, tiers: &[&crate::Contexts]) -> Evaluation {
     use crate::config::ValueData;
     let Some(snapshot) = client.snapshot() else {
@@ -193,15 +205,20 @@ pub fn evaluate(client: &crate::Client, key: &str, tiers: &[&crate::Contexts]) -
     let Some(cfg) = snapshot.configs.get(key) else {
         return Evaluation::NotFound;
     };
-    crate::eval::take_segment_reached();
-    let matched = cfg.evaluate(tiers);
-    if crate::eval::take_segment_reached() {
-        return Evaluation::Unsupported("IN_SEG / NOT_IN_SEG (milestone 3b)");
-    }
-    let Some(m) = matched else {
+    let Some(m) = cfg.evaluate_in(tiers, &snapshot.configs) else {
         return Evaluation::NoMatch;
     };
-    let value = match &m.value.data {
+    let env = client.env_lookup();
+    let resolved = match crate::resolve::resolve_value(m.value, &cfg.key, &cfg.value_type, &**env) {
+        Ok(v) => v,
+        Err(e) => {
+            return Evaluation::Error {
+                kind: e.kind.as_str(),
+                message: e.to_string(),
+            };
+        }
+    };
+    let value = match &resolved.data {
         None => RawValue::Null,
         Some(ValueData::Bool(b)) => RawValue::Bool(*b),
         Some(ValueData::Int(i)) => RawValue::Int(*i),
@@ -215,11 +232,31 @@ pub fn evaluate(client: &crate::Client, key: &str, tiers: &[&crate::Contexts]) -
         }
     };
     Evaluation::Match(Matched {
-        value_type: m.value.value_type.as_str().to_owned(),
+        value_type: resolved.value_type.as_str().to_owned(),
         value,
         reason: m.reason.as_str(),
         rule_index: m.rule_index,
+        weighted_index: m.weighted_index,
+        missing_hash_property: m.missing_hash_property.map(str::to_owned),
     })
+}
+
+/// Parses a Quonfig ISO 8601 duration (ITD `tests/duration/grammar.yaml`).
+pub fn parse_duration(s: &str) -> Option<Duration> {
+    crate::duration::parse_iso8601_duration(s).ok()
+}
+
+/// Whether `pattern` compiles for `PROP_MATCHES` / `PROP_DOES_NOT_MATCH`.
+pub fn regex_compiles(pattern: &str) -> bool {
+    crate::eval::regex_go::compile(pattern).is_ok()
+}
+
+/// Whether `pattern` (compiled as `PROP_MATCHES` compiles it) matches
+/// `text`; `None` when it does not compile.
+pub fn regex_is_match(pattern: &str, text: &str) -> Option<bool> {
+    crate::eval::regex_go::compile(pattern)
+        .ok()
+        .map(|r| r.is_match(text))
 }
 
 #[cfg(test)]
