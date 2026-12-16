@@ -1,0 +1,85 @@
+name: Test
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+  RUSTDOCFLAGS: -D warnings
+
+jobs:
+  test:
+    # Required-check names: "Test (Rust 1.85)" and "Test (Rust stable)".
+    name: Test (Rust ${{ matrix.rust }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # 1.85 is the MSRV (Cargo.toml rust-version); stable catches new lints.
+        rust: ['1.85', 'stable']
+    steps:
+      - name: Checkout sdk-rust
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          path: sdk-rust
+
+      - name: Checkout integration-test-data
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: quonfig/integration-test-data
+          path: integration-test-data
+          # Pinned to a tag (not main) so a typo in shared YAML can't break
+          # every SDK's CI at once. Bump to a newer tag when adopting new test
+          # cases; every workflow must pin the same tag (scripts/check-itd-refs.sh).
+          ref: v2026.12.14
+
+      - name: Install Rust ${{ matrix.rust }}
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31  # master 2026-12-10
+        with:
+          toolchain: ${{ matrix.rust }}
+          components: rustfmt, clippy
+
+      - name: Check integration-test-data refs match
+        working-directory: sdk-rust
+        run: scripts/check-itd-refs.sh
+
+      - name: Check formatting
+        working-directory: sdk-rust
+        run: cargo fmt --all --check
+
+      # --all-features compiles the hidden test-hooks seams (and, later, the
+      # chaos harness) so they are linted on every PR.
+      - name: Clippy
+        working-directory: sdk-rust
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+
+      - name: Clippy (default features)
+        working-directory: sdk-rust
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Test
+        working-directory: sdk-rust
+        run: cargo test --locked --workspace --all-features
+
+      - name: Docs
+        working-directory: sdk-rust
+        run: cargo doc --locked --workspace --no-deps
+
+  deny:
+    name: cargo-deny
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout sdk-rust
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: cargo deny check
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa  # v2.1.5
+        with:
+          command: check advisories bans licenses sources

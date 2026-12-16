@@ -1,0 +1,7 @@
+# Every Mutex lock goes through crate::sync::lock, which recovers a poisoned
+# lock instead of panicking (plan section 6.8). The getters are panic
+# boundaries, so a caught panic can poison any lock held at the time; Go's
+# mutexes have no poisoning, and this keeps behaviour equal.
+disallowed-methods = [
+  { path = "std::sync::Mutex::lock", reason = "use crate::sync::lock, which is poison-tolerant (plan section 6.8)" },
+]

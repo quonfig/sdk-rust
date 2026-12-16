@@ -1,0 +1,42 @@
+# Dependabot version updates (SOC 2 SSDLC). Weekly; minor and patch bumps are
+# grouped into one PR per ecosystem, majors stay separate. Security updates are
+# enabled in the repo settings and are not grouped here.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: "ci"
+    labels:
+      - dependencies
+      - github-actions
+    groups:
+      github-actions-minor-patch:
+        update-types: ["minor", "patch"]
+
+  - package-ecosystem: cargo
+    directory: "/"
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: "deps"
+    labels:
+      - dependencies
+      - rust
+    open-pull-requests-limit: 5
+    groups:
+      cargo-minor-patch:
+        update-types: ["minor", "patch"]
+    ignore:
+      # A dependency requirement in Cargo.toml is a floor every customer's
+      # build must satisfy, and a 0.x minor or any major is breaking. Raise
+      # those deliberately in a release, not via Dependabot. Also review by
+      # hand any bump that raises a dependency's rust-version above our MSRV.
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
