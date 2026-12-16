@@ -1,38 +1,52 @@
 //! Quonfig SDK for Rust: feature flags, live config and dynamic log levels.
 //!
-//! This crate is under construction and has no public API yet. The design is
-//! the Quonfig project plan `plans/2026-12-15-sdk-rust.md`.
+//! This crate is under construction. So far a [`Client`] can load a local
+//! workspace (datadir mode); evaluation and delivery come in later
+//! milestones of the Quonfig project plan `plans/2026-12-15-sdk-rust.md`.
 
 // Internal building blocks for the client. They are wired up by later
 // milestones, so most of them have no caller yet outside their own tests.
+mod client;
+#[allow(dead_code)]
+mod config;
 #[allow(dead_code)]
 mod env;
+mod error;
+#[allow(dead_code)]
+mod goparse;
+#[allow(dead_code)]
+mod jsonde;
 #[allow(dead_code)]
 mod runtime;
 #[allow(dead_code)]
 mod sync;
 #[allow(dead_code)]
 mod wait;
+#[allow(dead_code)]
+mod workspace;
+
+pub use client::{Client, ClientBuilder};
+pub use error::BuildError;
 
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub mod test_hooks;
+#[cfg(test)]
+mod testitd;
+#[cfg(test)]
+mod testlog;
 
 // The approved runtime dependencies (plan section 4, D1) are pinned in
 // milestone 1, ahead of the milestones that first use them. Remove each line
 // when its crate gains a real use.
 use aes_gcm as _;
-use arc_swap as _;
 use base64 as _;
 use fastrand as _;
 use hkdf as _;
 use md5 as _;
 use regex as _;
 use reqwest as _;
-use serde as _;
-use serde_json as _;
 use sha2 as _;
-use thiserror as _;
 use x25519_dalek as _;
 
 /// The value of the `X-Quonfig-SDK-Version` header on every request

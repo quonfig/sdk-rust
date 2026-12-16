@@ -11,3 +11,9 @@ follows [Semantic Versioning](https://semver.org/).
 - Crate skeleton: `quonfig` (MSRV 1.85) and the unpublished `quonfig-conformance`
   runner, CI (fmt, clippy, tests on 1.85 and stable, cargo-deny), and the hidden
   `test-hooks` seams (SDK runtime clock control, wait recorder, bootstrap env map).
+- Datadir mode: `Client::builder().datadir(..).environment(..).build()` loads a
+  local workspace with sdk-go's loader rules. `build()` returns
+  `BuildError::Config` for invalid settings or for neither an SDK key nor a
+  datadir, and `BuildError::Datadir` when the workspace does not load.
+  `Client::config_install_count` and `Client::held_generation` report installs.
+  No evaluation yet.
