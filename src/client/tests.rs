@@ -1,10 +1,8 @@
 //! Datadir-mode client tests, ported from sdk-go `workspace_loader_test.go`
 //! (the `NewClient` rows) and the build rules of plan sections 5.1 and 5.2.
 //!
-//! There are no typed getters until milestone 4, so where Go reads a value
-//! through a getter these tests read the installed config's rule for the
-//! selected environment (or evaluate it). Milestone 4 switches them to the
-//! getters.
+//! Where Go reads a value through a getter these tests do too. Secrets
+//! decrypt from milestone 5, so a secret is read as its installed rule.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -74,13 +72,10 @@ fn datadir_loads_the_itd_workspace() {
         .build()
         .unwrap();
     assert_eq!(
-        first_rule_value(&client, "brand.new.string"),
-        Some(ValueData::String("hello.world".into()))
+        client.get_string("brand.new.string", None),
+        Ok(Some("hello.world".to_owned()))
     );
-    assert_eq!(
-        first_rule_value(&client, "always.true"),
-        Some(ValueData::Bool(true))
-    );
+    assert_eq!(client.get_bool("always.true", None), Ok(Some(true)));
     let snapshot = client.snapshot().unwrap();
     assert_eq!(&*snapshot.env_id, "Production");
     assert_eq!(&*snapshot.version, "local");
@@ -98,10 +93,7 @@ fn datadir_with_explicit_environment() {
         .environment("Production")
         .build()
         .unwrap();
-    assert_eq!(
-        first_rule_value(&client, "flag"),
-        Some(ValueData::Bool(true))
-    );
+    assert_eq!(client.get_bool("flag", None), Ok(Some(true)));
 }
 
 #[test]
@@ -131,10 +123,7 @@ fn datadir_skips_invalid_files_when_others_load_and_warns() {
             .build()
     });
     let client = client.unwrap();
-    assert_eq!(
-        first_rule_value(&client, "flag"),
-        Some(ValueData::Bool(true))
-    );
+    assert_eq!(client.get_bool("flag", None), Ok(Some(true)));
     let warns: Vec<_> = lines
         .iter()
         .filter(|l| l.level == log::Level::Warn && l.target == "quonfig")
@@ -181,10 +170,7 @@ fn datadir_install_counts_once_and_holds_generation_zero() {
         .unwrap();
     assert_eq!(client.config_install_count(), 1);
     assert_eq!(client.held_generation(), 0);
-    assert_eq!(
-        first_rule_value(&client, "flag"),
-        Some(ValueData::Bool(false))
-    );
+    assert_eq!(client.get_bool("flag", None), Ok(Some(false)));
 }
 
 #[test]
@@ -241,6 +227,35 @@ fn no_key_and_no_datadir_is_a_config_error() {
     assert!(msg.contains("datadir"), "{msg}");
 }
 
+/// Plan 5.1: a config error returns before any I/O, so a broken dev-context
+/// tokens file is never read (and never WARNs) for a builder that fails.
+#[test]
+fn config_errors_return_before_reading_the_tokens_file() {
+    let home = crate::workspace::tests::TempDir::new();
+    let name =
+        crate::dev_context::token_filename(&crate::dev_context::api_urls_for_domain("quonfig.com"));
+    std::fs::create_dir_all(home.path().join(".quonfig")).unwrap();
+    std::fs::write(home.path().join(".quonfig").join(name), "not json").unwrap();
+    let home_str = home.path().to_str().unwrap().to_owned();
+
+    let (r, lines) = testlog::capture(|| {
+        builder_with_env(&[("HOME", &home_str)])
+            .quonfig_user_context(true)
+            .build()
+    });
+    config_err(r);
+    assert!(lines.is_empty(), "no-key-no-datadir logged: {lines:?}");
+
+    let (r, lines) = testlog::capture(|| {
+        builder_with_env(&[("HOME", &home_str)])
+            .quonfig_user_context(true)
+            .sdk_key("sdk-key")
+            .build()
+    });
+    config_err(r);
+    assert!(lines.is_empty(), "delivery-mode error logged: {lines:?}");
+}
+
 #[test]
 fn datadir_with_an_sdk_key_still_loads_from_disk() {
     let dir = write_workspace(&[("feature-flags/flag.json", FLAG_PROD_STAGING)]);
@@ -249,10 +264,7 @@ fn datadir_with_an_sdk_key_still_loads_from_disk() {
         .environment("Production")
         .build()
         .unwrap();
-    assert_eq!(
-        first_rule_value(&client, "flag"),
-        Some(ValueData::Bool(true))
-    );
+    assert_eq!(client.get_bool("flag", None), Ok(Some(true)));
 }
 
 #[test]

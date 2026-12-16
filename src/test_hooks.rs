@@ -127,117 +127,23 @@ impl Diagnostics {
     }
 }
 
-/// What the internal evaluator answers for one key: the seam the
-/// conformance runner drives until the typed getters land (plan section 8,
-/// milestones 3a to 4).
-#[derive(Clone, Debug, PartialEq)]
-#[non_exhaustive]
-pub enum Evaluation {
-    /// The key is not in the installed config set, or nothing is installed.
-    NotFound,
-    /// The key exists and no rule matched.
-    NoMatch,
-    /// A rule matched.
-    Match(Matched),
-    /// A rule matched but its value did not resolve: an unset or
-    /// uncoercible ENV_VAR variable.
-    Error {
-        /// The Go sentinel's text: `missing_env_var` or
-        /// `unable_to_coerce_env_var`.
-        kind: &'static str,
-        /// The error text (never the variable's value).
-        message: String,
-    },
+/// How many SDK-owned threads (`quonfig-sdk`, `quonfig-callbacks`) are
+/// running in this process.
+pub fn live_sdk_threads() -> usize {
+    crate::runtime::live_sdk_threads()
 }
 
-/// A matched rule's value, before any typed-getter conversion.
-#[derive(Clone, Debug, PartialEq)]
-#[non_exhaustive]
-pub struct Matched {
-    /// The value's wire type (`string`, `int`, `weighted_values`, ...).
-    pub value_type: String,
-    /// The value.
-    pub value: RawValue,
-    /// The OpenFeature reason (`STATIC`, `TARGETING_MATCH`, `SPLIT`).
-    pub reason: &'static str,
-    /// The index of the matched rule within its rule list.
-    pub rule_index: usize,
-    /// The chosen variant of a weighted value.
-    pub weighted_index: Option<usize>,
-    /// The weighted value's hash property, when it was missing from the
-    /// context.
-    pub missing_hash_property: Option<String>,
-}
-
-/// A stored value, as decoded.
-#[derive(Clone, Debug, PartialEq)]
-#[non_exhaustive]
-pub enum RawValue {
-    /// A null value.
-    Null,
-    /// A `bool`.
-    Bool(bool),
-    /// An `int`.
-    Int(i64),
-    /// A `double`.
-    Double(f64),
-    /// A `string`, `log_level` or `duration` (unparsed ISO 8601) value.
-    String(String),
-    /// A `string_list`.
-    StringList(Vec<String>),
-    /// A `json` value, or a value of a type the SDK does not know.
-    Json(serde_json::Value),
-    /// A stored `int` or `double` kept raw because it does not parse.
-    Unparsed(String),
-    /// A value the evaluator leaves as it is: a `provided` value whose
-    /// source is not ENV_VAR, an empty `weighted_values` list, a `schema`.
-    Unresolved,
-}
-
-/// Evaluates `key` against the context `tiers` (oldest first: global,
-/// bound, per-call), resolving segments, weighted values and ENV_VAR
-/// values, with no typed-getter rules applied.
-pub fn evaluate(client: &crate::Client, key: &str, tiers: &[&crate::Contexts]) -> Evaluation {
-    use crate::config::ValueData;
-    let Some(snapshot) = client.snapshot() else {
-        return Evaluation::NotFound;
-    };
-    let Some(cfg) = snapshot.configs.get(key) else {
-        return Evaluation::NotFound;
-    };
-    let Some(m) = cfg.evaluate_in(tiers, &snapshot.configs) else {
-        return Evaluation::NoMatch;
-    };
-    let env = client.env_lookup();
-    let resolved = match crate::resolve::resolve_value(m.value, &cfg.key, &cfg.value_type, &**env) {
-        Ok(v) => v,
-        Err(e) => {
-            return Evaluation::Error {
-                kind: e.kind.as_str(),
-                message: e.to_string(),
-            };
-        }
-    };
-    let value = match &resolved.data {
-        None => RawValue::Null,
-        Some(ValueData::Bool(b)) => RawValue::Bool(*b),
-        Some(ValueData::Int(i)) => RawValue::Int(*i),
-        Some(ValueData::Double(f)) => RawValue::Double(*f),
-        Some(ValueData::String(s)) => RawValue::String(s.clone()),
-        Some(ValueData::StringList(l)) => RawValue::StringList(l.clone()),
-        Some(ValueData::Json(v) | ValueData::Other(v)) => RawValue::Json(v.clone()),
-        Some(ValueData::Unparsed(s)) => RawValue::Unparsed(s.clone()),
-        Some(ValueData::Provided(_) | ValueData::WeightedValues(_) | ValueData::Schema(_)) => {
-            RawValue::Unresolved
-        }
-    };
-    Evaluation::Match(Matched {
-        value_type: resolved.value_type.as_str().to_owned(),
-        value,
-        reason: m.reason.as_str(),
-        rule_index: m.rule_index,
-        weighted_index: m.weighted_index,
-        missing_hash_property: m.missing_hash_property.map(str::to_owned),
+/// How many `on_config_update` deliveries the client has run (the chaos
+/// `readyEventCount` probe), and how many of them panicked
+/// (`callback_errors_total{callback="on_config_update"}`). Zero for a
+/// client with no callback.
+pub fn config_update_counts(client: &crate::Client) -> (u64, u64) {
+    use std::sync::atomic::Ordering;
+    client.shared().callbacks.as_ref().map_or((0, 0), |cb| {
+        (
+            cb.stats.deliveries.load(Ordering::Relaxed),
+            cb.stats.errors.load(Ordering::Relaxed),
+        )
     })
 }
 

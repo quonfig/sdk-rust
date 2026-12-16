@@ -1,21 +1,32 @@
-//! The client and its builder (plan sections 5.1, 5.2 and 5.7).
+//! The client and its builder (plan sections 5.1, 5.2, 5.6 and 5.7).
 //!
-//! Milestone 2 has datadir mode only, and no evaluation: `build()` loads and
-//! installs the workspace. Delivery mode (an SDK key without a datadir)
-//! arrives with the transport in milestone 8.
+//! Datadir mode only so far: `build()` loads and installs the workspace.
+//! Delivery mode (an SDK key without a datadir) arrives with the transport
+//! in milestone 8.
+//!
+//! Ownership (plan section 5.7): a [`Client`] is a cheap handle onto an
+//! `Arc<Handle>`; the handle owns the SDK threads and holds an
+//! `Arc<Shared>` with everything evaluation and the install paths read.
+//! Background work holds `Arc<Shared>` only, never the handle, so dropping
+//! the last `Client` shuts the client down.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::thread::JoinHandle;
 
 use arc_swap::ArcSwapOption;
 
+use crate::callbacks::{Callbacks, ConfigUpdateFn};
 use crate::config::{ConfigEnvelope, effective_send_to_client_sdk};
+use crate::context::Contexts;
 use crate::env::BootstrapEnv;
 use crate::error::BuildError;
 use crate::eval::Compiled;
 use crate::resolve::{EnvLookup, process_env_lookup};
+use crate::runtime::on_sdk_thread;
 use crate::sync::lock;
 use crate::workspace::load_workspace_envelope;
 
@@ -59,25 +70,48 @@ struct InstallState {
     installs: u64,
 }
 
-/// State shared by every handle to one client.
-struct Shared {
-    snapshot: ArcSwapOption<Snapshot>,
+/// State shared by every handle to one client and by its install paths.
+pub(crate) struct Shared {
+    pub(crate) snapshot: ArcSwapOption<Snapshot>,
     install: Mutex<InstallState>,
     /// Reads ENV_VAR-provided values (and, from milestone 5, qf1 keysets).
-    env_lookup: EnvLookup,
+    pub(crate) env_lookup: EnvLookup,
+    /// Whether getters may answer from the snapshot (Go `transport == nil
+    /// || initialized`). A datadir client is ready from `build()`.
+    pub(crate) ready: AtomicBool,
+    /// The oldest context tier: the dev context with the global context
+    /// merged over it. Empty when neither is set.
+    pub(crate) base_context: Contexts,
+    /// The config key `should_log_path` reads.
+    pub(crate) logger_key: Option<String>,
+    /// Keys whose failed read has been logged (Go `readFailureWarned`).
+    pub(crate) read_failure_warned: Mutex<HashSet<Box<str>>>,
+    /// Keys whose missing hash property has been logged (Go
+    /// `hashPropertyWarned`).
+    pub(crate) hash_property_warned: Mutex<HashSet<Box<str>>>,
+    /// The `on_config_update` delivery queue, when a callback is set.
+    pub(crate) callbacks: Option<Callbacks>,
 }
 
 impl Shared {
-    fn new(env_lookup: EnvLookup) -> Self {
+    pub(crate) fn new(env_lookup: EnvLookup) -> Self {
         Self {
             snapshot: ArcSwapOption::empty(),
             install: Mutex::new(InstallState::default()),
             env_lookup,
+            ready: AtomicBool::new(false),
+            base_context: Contexts::new(),
+            logger_key: None,
+            read_failure_warned: Mutex::new(HashSet::new()),
+            hash_property_warned: Mutex::new(HashSet::new()),
+            callbacks: None,
         }
     }
 
     /// Go `installEnvelope`. The snapshot is built before taking the lock.
-    fn install(&self, envelope: ConfigEnvelope) {
+    /// The caller delivers `on_config_update` afterwards, with no lock held
+    /// ([`Self::deliver_config_updates`]).
+    pub(crate) fn install(&self, envelope: ConfigEnvelope) {
         let snapshot = Arc::new(Snapshot::from_envelope(envelope));
         let mut state = lock(&self.install);
         // An unversioned install (generation <= 0) carries no ordering
@@ -87,23 +121,129 @@ impl Shared {
         }
         state.installs += 1;
         self.snapshot.store(Some(snapshot));
+        self.ready.store(true, Ordering::Release);
+    }
+
+    /// Queues `on_config_update` for one install. With `wait`, returns once
+    /// it has run (plan D9 (a)), except on an SDK thread, where waiting
+    /// could deadlock.
+    pub(crate) fn deliver_config_updates(&self, wait: bool) {
+        if let Some(cb) = &self.callbacks {
+            cb.deliver(wait);
+        }
+    }
+
+    /// Logs once per key that a read returned no value (Go
+    /// `warnReadFailure`).
+    pub(crate) fn warn_read_failure(&self, key: &str, reason: &str) {
+        if first_time(&self.read_failure_warned, key) {
+            log::warn!(
+                target: "quonfig",
+                "quonfig: read of {key:?} returned no value; the caller's default applies: {reason}"
+            );
+        }
+    }
+
+    /// Logs once per key that a weighted rollout hashed a missing property
+    /// (Go `warnHashPropertyMissing`).
+    pub(crate) fn warn_hash_property_missing(&self, key: &str, prop: &str) {
+        if first_time(&self.hash_property_warned, key) {
+            log::warn!(
+                target: "quonfig",
+                "quonfig: weighted rollout for {key:?} hashes on {prop:?} which is missing from context; hashing an empty value instead"
+            );
+        }
     }
 }
 
-/// A Quonfig client. Cheap to clone; every clone shares one client.
+/// Records `key` in `set`; true the first time. Allocates only then, so a
+/// repeat on the read path stays allocation-free.
+fn first_time(set: &Mutex<HashSet<Box<str>>>, key: &str) -> bool {
+    let mut set = lock(set);
+    if set.contains(key) {
+        return false;
+    }
+    set.insert(key.into())
+}
+
+/// Owns the SDK threads of one client. Dropping the last [`Client`] drops
+/// it, which shuts the client down without blocking.
+pub(crate) struct Handle {
+    pub(crate) shared: Arc<Shared>,
+    callback_thread: Mutex<Option<JoinHandle<()>>>,
+    closed: AtomicBool,
+}
+
+impl Handle {
+    /// Stops the client. Idempotent. Joins the callback thread after it
+    /// has run every queued delivery, unless called from an SDK thread
+    /// (from inside a callback), which only signals. A close() from the
+    /// application still joins after a callback has already closed.
+    fn close(&self) {
+        if !self.closed.swap(true, Ordering::AcqRel) {
+            if let Some(cb) = &self.shared.callbacks {
+                cb.stop();
+            }
+        }
+        if on_sdk_thread() {
+            return;
+        }
+        // Take the handle before joining so the lock is not held across
+        // the join; a concurrent close() then finds None and returns.
+        let thread = lock(&self.callback_thread).take();
+        if let Some(t) = thread {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        // Signal only: the callback thread exits once its queue drains.
+        if let Some(cb) = &self.shared.callbacks {
+            cb.stop();
+        }
+    }
+}
+
+/// A Quonfig client. Cheap to clone; every clone shares one client, and
+/// the client shuts down when the last clone is dropped.
+///
+/// Inside an [`on_config_update`](ClientBuilder::on_config_update) callback,
+/// capture a [`WeakClient`] ([`Client::downgrade`]), not a `Client`: a
+/// strong handle held by the client's own callback keeps it alive forever.
 #[derive(Clone)]
 pub struct Client {
-    shared: Arc<Shared>,
+    handle: Arc<Handle>,
 }
 
 impl fmt::Debug for Client {
     // Never print the snapshot: config values may be confidential.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let state = lock(&self.shared.install);
+        let state = lock(&self.shared().install);
         f.debug_struct("Client")
             .field("config_install_count", &state.installs)
             .field("held_generation", &state.held_generation)
             .finish_non_exhaustive()
+    }
+}
+
+/// A handle that does not keep the client alive. See [`Client::downgrade`].
+#[derive(Clone, Debug, Default)]
+pub struct WeakClient {
+    handle: Weak<Handle>,
+}
+
+impl fmt::Debug for Handle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Handle").finish_non_exhaustive()
+    }
+}
+
+impl WeakClient {
+    /// The client, if it is still alive.
+    pub fn upgrade(&self) -> Option<Client> {
+        self.handle.upgrade().map(|handle| Client { handle })
     }
 }
 
@@ -113,11 +253,37 @@ impl Client {
         ClientBuilder::default()
     }
 
+    pub(crate) fn shared(&self) -> &Shared {
+        &self.handle.shared
+    }
+
+    /// A handle that does not keep the client alive, for use inside its
+    /// own `on_config_update` callback.
+    pub fn downgrade(&self) -> WeakClient {
+        WeakClient {
+            handle: Arc::downgrade(&self.handle),
+        }
+    }
+
+    /// Whether the client holds config. A datadir client is ready once
+    /// `build()` returns.
+    pub fn is_ready(&self) -> bool {
+        self.shared().ready.load(Ordering::Acquire)
+    }
+
+    /// Shuts the client down: stops its background threads after any
+    /// queued `on_config_update` delivery has run. Idempotent, and safe to
+    /// call from inside `on_config_update`. Getters keep answering from the
+    /// config the client holds.
+    pub fn close(&self) {
+        self.handle.close();
+    }
+
     /// How many times a config set has been installed over the client's
     /// life, on every install path (Go `ConfigInstallCount`). A datadir
     /// client installs once, in `build()`.
     pub fn config_install_count(&self) -> u64 {
-        lock(&self.shared.install).installs
+        lock(&self.shared().install).installs
     }
 
     /// The generation of the config set the client holds: 0 before the
@@ -125,19 +291,41 @@ impl Client {
     /// generation watermark. An unversioned install never lowers it, so it
     /// is the highest generation installed so far (Go `HeldGeneration`).
     pub fn held_generation(&self) -> i64 {
-        lock(&self.shared.install).held_generation
+        lock(&self.shared().install).held_generation
     }
 
     /// The installed snapshot, if any.
-    #[cfg_attr(not(feature = "test-hooks"), allow(dead_code))] // read by the getters from milestone 4
+    #[cfg(test)]
     pub(crate) fn snapshot(&self) -> Option<Arc<Snapshot>> {
-        self.shared.snapshot.load_full()
+        self.shared().snapshot.load_full()
     }
 
     /// The lookup for ENV_VAR-provided values.
-    #[cfg_attr(not(feature = "test-hooks"), allow(dead_code))] // read by the getters from milestone 4
+    #[cfg(test)]
     pub(crate) fn env_lookup(&self) -> &EnvLookup {
-        &self.shared.env_lookup
+        &self.shared().env_lookup
+    }
+
+    /// A client over `shared` with no threads, for tests that need a state
+    /// `build()` cannot make (a client that is not ready yet).
+    #[cfg(test)]
+    pub(crate) fn from_shared(shared: Shared) -> Self {
+        Self {
+            handle: Arc::new(Handle {
+                shared: Arc::new(shared),
+                callback_thread: Mutex::new(None),
+                closed: AtomicBool::new(false),
+            }),
+        }
+    }
+
+    /// Installs `envelope` and delivers `on_config_update` the way a
+    /// `refresh()` does: waits for the delivery unless on an SDK thread.
+    /// The stand-in install path for tests until delivery mode lands.
+    #[cfg(test)]
+    pub(crate) fn install_and_deliver(&self, envelope: ConfigEnvelope) {
+        self.shared().install(envelope);
+        self.shared().deliver_config_updates(true);
     }
 }
 
@@ -148,6 +336,10 @@ pub struct ClientBuilder {
     datadir: Option<PathBuf>,
     environment: Option<String>,
     env_lookup: Option<EnvLookup>,
+    global_context: Option<Contexts>,
+    quonfig_user_context: Option<bool>,
+    logger_key: Option<String>,
+    on_config_update: Option<ConfigUpdateFn>,
     bootstrap_env: BootstrapEnv,
 }
 
@@ -160,6 +352,13 @@ impl std::fmt::Debug for ClientBuilder {
             .field("datadir", &self.datadir)
             .field("environment", &self.environment)
             .field("env_lookup", &self.env_lookup.as_ref().map(|_| "<fn>"))
+            .field("global_context", &self.global_context)
+            .field("quonfig_user_context", &self.quonfig_user_context)
+            .field("logger_key", &self.logger_key)
+            .field(
+                "on_config_update",
+                &self.on_config_update.as_ref().map(|_| "<fn>"),
+            )
             .field("bootstrap_env", &self.bootstrap_env)
             .finish()
     }
@@ -197,6 +396,44 @@ impl ClientBuilder {
         lookup: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
     ) -> Self {
         self.env_lookup = Some(Arc::new(lookup));
+        self
+    }
+
+    /// A context every evaluation sees, under any bound or per-call context
+    /// (a newer tier replaces whole named contexts).
+    pub fn global_context(mut self, ctx: Contexts) -> Self {
+        self.global_context = Some(ctx);
+        self
+    }
+
+    /// Whether to add `quonfig-user.email` from the `qfg login` tokens
+    /// file (`~/.quonfig/tokens.json`) under the global context. On by
+    /// default; when not set, `QUONFIG_DEV_CONTEXT=false` turns it off. A
+    /// production server has no tokens file, so rules keyed on
+    /// `quonfig-user` only fire on a developer's machine.
+    pub fn quonfig_user_context(mut self, enabled: bool) -> Self {
+        self.quonfig_user_context = Some(enabled);
+        self
+    }
+
+    /// The log-level config key [`Client::should_log_path`] reads.
+    pub fn logger_key(mut self, key: impl Into<String>) -> Self {
+        self.logger_key = Some(key.into());
+        self
+    }
+
+    /// Called after every config install, on any path, on the SDK's
+    /// `quonfig-callbacks` thread. Deliveries run one at a time in install
+    /// order, with no SDK lock held, so the callback may call getters or
+    /// [`Client::close`]. A panic is caught and logged; later deliveries go
+    /// on. With a datadir, `build()` returns after the first delivery has
+    /// run.
+    ///
+    /// To use the client inside the callback, capture a [`WeakClient`]
+    /// ([`Client::downgrade`]); a captured `Client` keeps the client alive
+    /// forever.
+    pub fn on_config_update(mut self, f: impl Fn() + Send + Sync + 'static) -> Self {
+        self.on_config_update = Some(Arc::new(f));
         self
     }
 
@@ -238,6 +475,9 @@ impl ClientBuilder {
         if self.environment.as_deref() == Some("") {
             return Err(BuildError::Config("environment must not be empty".into()));
         }
+        if self.logger_key.as_deref() == Some("") {
+            return Err(BuildError::Config("logger_key must not be empty".into()));
+        }
 
         // Env overrides fill only what the caller did not set, and an empty
         // variable counts as unset (sdk-go quonfig.go:178-183).
@@ -246,26 +486,9 @@ impl ClientBuilder {
         let environment = self.environment.or_else(|| from_env("QUONFIG_ENVIRONMENT"));
         let sdk_key = self.sdk_key.or_else(|| from_env("QUONFIG_BACKEND_SDK_KEY"));
 
-        let shared = Shared::new(self.env_lookup.unwrap_or_else(process_env_lookup));
-
-        if let Some(datadir) = self.datadir {
-            let load = load_workspace_envelope(&datadir, environment.as_deref())
-                .map_err(|e| BuildError::Datadir(e.to_string()))?;
-            if !load.skipped.is_empty() {
-                log::warn!(
-                    target: "quonfig",
-                    "quonfig: datadir load skipped unreadable config files datadir={:?} err={:?}",
-                    datadir.display().to_string(),
-                    load.skipped.join("; ")
-                );
-            }
-            shared.install(load.envelope);
-            return Ok(Client {
-                shared: Arc::new(shared),
-            });
-        }
-
-        if sdk_key.is_none() {
+        // Both checks come before the dev-context read: no I/O for a
+        // builder that fails (plan 5.1).
+        if self.datadir.is_none() && sdk_key.is_none() {
             // D6 (c): a construction error, as Node, Ruby, Java and .NET do.
             return Err(BuildError::Config(
                 "no SDK key and no datadir: set sdk_key(..) or QUONFIG_BACKEND_SDK_KEY to load \
@@ -273,12 +496,62 @@ impl ClientBuilder {
                     .into(),
             ));
         }
-        // TODO(milestone 8): delivery mode (hedged fetch, init policy).
-        Err(BuildError::Config(
-            "delivery mode (an SDK key without a datadir) is not implemented yet".into(),
-        ))
+        let Some(datadir) = self.datadir else {
+            // TODO(milestone 8): delivery mode (hedged fetch, init policy).
+            return Err(BuildError::Config(
+                "delivery mode (an SDK key without a datadir) is not implemented yet".into(),
+            ));
+        };
+
+        let mut shared = Shared::new(self.env_lookup.unwrap_or_else(process_env_lookup));
+        shared.logger_key = self.logger_key;
+        // The oldest tiers: dev context, then the global context over it.
+        let dev = if crate::dev_context::enabled(self.quonfig_user_context, env) {
+            let domain = from_env("QUONFIG_DOMAIN").unwrap_or_else(|| "quonfig.com".to_owned());
+            crate::dev_context::load(&crate::dev_context::api_urls_for_domain(&domain), env)
+        } else {
+            None
+        };
+        shared.base_context = match (dev, self.global_context) {
+            (Some(dev), Some(global)) => dev.merge(&global),
+            (Some(c), None) | (None, Some(c)) => c,
+            (None, None) => Contexts::new(),
+        };
+
+        let load = load_workspace_envelope(&datadir, environment.as_deref())
+            .map_err(|e| BuildError::Datadir(e.to_string()))?;
+        if !load.skipped.is_empty() {
+            log::warn!(
+                target: "quonfig",
+                "quonfig: datadir load skipped unreadable config files datadir={:?} err={:?}",
+                datadir.display().to_string(),
+                load.skipped.join("; ")
+            );
+        }
+
+        let mut callback_thread = None;
+        if let Some(f) = self.on_config_update {
+            let (callbacks, thread) = Callbacks::start(f).map_err(|e| {
+                BuildError::Config(format!("could not start the callback thread: {e}"))
+            })?;
+            shared.callbacks = Some(callbacks);
+            callback_thread = Some(thread);
+        }
+        let client = Client {
+            handle: Arc::new(Handle {
+                shared: Arc::new(shared),
+                callback_thread: Mutex::new(callback_thread),
+                closed: AtomicBool::new(false),
+            }),
+        };
+        // Go: installEnvelope, then deliverConfigUpdates, then return.
+        client.shared().install(load.envelope);
+        client.shared().deliver_config_updates(true);
+        Ok(client)
     }
 }
 
+#[cfg(test)]
+mod lifecycle_tests;
 #[cfg(test)]
 mod tests;

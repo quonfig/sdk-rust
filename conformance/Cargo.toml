@@ -23,7 +23,7 @@ path = "tests/itd.rs"
 harness = false
 
 [lints.rust]
-unsafe_code = "forbid"
+unsafe_code = "deny"
 
 [lints.clippy]
 disallowed_methods = "deny"

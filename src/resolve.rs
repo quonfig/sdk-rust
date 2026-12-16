@@ -48,6 +48,8 @@ impl ResolveErrorKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ResolveError {
     pub(crate) kind: ResolveErrorKind,
+    /// The environment variable the value names.
+    pub(crate) var: String,
     pub(crate) message: String,
 }
 
@@ -75,6 +77,7 @@ pub(crate) fn resolve_value<'a>(
     let Some(text) = env(&provided.lookup) else {
         return Err(ResolveError {
             kind: ResolveErrorKind::MissingEnvVar,
+            var: provided.lookup.clone(),
             message: format!(
                 "environment variable {:?} not set for config {config_key:?}",
                 provided.lookup
@@ -84,6 +87,7 @@ pub(crate) fn resolve_value<'a>(
     let (value_type, data) =
         coerce_value(&text, config_value_type).map_err(|reason| ResolveError {
             kind: ResolveErrorKind::UnableToCoerce,
+            var: provided.lookup.clone(),
             message: format!(
                 "environment variable {:?} cannot be converted to {} for config {config_key:?}: {reason}",
                 provided.lookup,

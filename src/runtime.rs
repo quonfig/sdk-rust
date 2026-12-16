@@ -6,6 +6,7 @@
 
 use std::cell::Cell;
 use std::io;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
 use tokio::runtime::Handle;
@@ -23,6 +24,33 @@ thread_local! {
 /// deadlocking on their own threads (plan section 2, re-entrancy guard).
 pub(crate) fn mark_sdk_thread() {
     ON_SDK_THREAD.with(|f| f.set(true));
+}
+
+/// SDK-owned threads that are running, for the lifecycle tests.
+static LIVE_SDK_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+/// How many SDK-owned threads are running in this process.
+pub(crate) fn live_sdk_threads() -> usize {
+    LIVE_SDK_THREADS.load(Ordering::SeqCst)
+}
+
+/// Counts one SDK thread as running from creation until it is dropped.
+/// Create it before spawning and move it into the thread, so the count
+/// never misses a thread that has not started yet.
+#[derive(Debug)]
+pub(crate) struct LiveThread(());
+
+impl LiveThread {
+    pub(crate) fn new() -> Self {
+        LIVE_SDK_THREADS.fetch_add(1, Ordering::SeqCst);
+        Self(())
+    }
+}
+
+impl Drop for LiveThread {
+    fn drop(&mut self) {
+        LIVE_SDK_THREADS.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// Whether the current thread is SDK-owned.
@@ -55,9 +83,11 @@ impl SdkRuntime {
     pub(crate) fn start(opts: RuntimeOptions) -> io::Result<Self> {
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let live = LiveThread::new();
         let thread = thread::Builder::new()
             .name(RUNTIME_THREAD_NAME.to_owned())
             .spawn(move || {
+                let _live = live;
                 mark_sdk_thread();
                 let mut builder = tokio::runtime::Builder::new_current_thread();
                 builder

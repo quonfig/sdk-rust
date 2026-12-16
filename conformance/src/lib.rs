@@ -9,6 +9,7 @@
 use std::path::{Path, PathBuf};
 
 pub mod eval_cases;
+pub mod openfeature;
 
 /// The ITD root this run reads.
 pub fn itd_root() -> PathBuf {
