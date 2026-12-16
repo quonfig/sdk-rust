@@ -117,12 +117,34 @@ pub(crate) fn load_workspace_envelope(
     })
 }
 
-/// Go `filepath.Base(filepath.Clean(dir))`.
+/// Go `filepath.Base(filepath.Clean(dir))`: `.` and `..` are resolved
+/// lexically first, so `ws/sub/..` is `ws`, `x/..` is `.`, `/..` is `/` and
+/// a leading `..` that cannot be resolved stays.
 fn workspace_id(dir: &Path) -> String {
-    match dir.components().next_back() {
-        Some(std::path::Component::Normal(name)) => name.to_string_lossy().into_owned(),
-        Some(c) => c.as_os_str().to_string_lossy().into_owned(),
-        None => ".".to_owned(),
+    use std::path::Component;
+    let mut rooted = false;
+    let mut parts: Vec<Component<'_>> = Vec::new();
+    for c in dir.components() {
+        match c {
+            Component::Prefix(_) => parts.push(c),
+            Component::RootDir => rooted = true,
+            Component::CurDir => {}
+            Component::ParentDir => match parts.last() {
+                Some(Component::Normal(_)) => {
+                    parts.pop();
+                }
+                // `..` at the root is the root.
+                _ if rooted => {}
+                _ => parts.push(c),
+            },
+            Component::Normal(_) => parts.push(c),
+        }
+    }
+    match parts.last() {
+        Some(Component::Normal(name)) => name.to_string_lossy().into_owned(),
+        Some(Component::ParentDir) => "..".to_owned(),
+        _ if rooted => std::path::MAIN_SEPARATOR.to_string(),
+        _ => ".".to_owned(),
     }
 }
 
@@ -660,6 +682,39 @@ pub(crate) mod tests {
         );
         let with_slash = PathBuf::from(format!("{}/", dir.path().display()));
         let load = load_workspace_envelope(&with_slash, Some("P")).unwrap();
+        assert_eq!(
+            load.envelope.meta.workspace_id,
+            dir.path().file_name().unwrap().to_string_lossy()
+        );
+    }
+
+    #[test]
+    fn workspace_id_cleans_the_path_like_go() {
+        // Go filepath.Base(filepath.Clean(dir)).
+        for (dir, want) in [
+            ("ws", "ws"),
+            ("ws/", "ws"),
+            ("ws/sub/..", "ws"),
+            ("./x/..", "."),
+            ("../ws/..", ".."),
+            ("a/./b/.", "b"),
+            ("/a/..", "/"),
+            ("/..", "/"),
+            ("/", "/"),
+            (".", "."),
+            ("..", ".."),
+            ("../..", ".."),
+            ("a/b/../../c", "c"),
+        ] {
+            assert_eq!(workspace_id(Path::new(dir)), want, "{dir}");
+        }
+    }
+
+    #[test]
+    fn workspace_id_with_dotdot_is_the_real_directory_name() {
+        let dir = write_workspace(&[("configs/a.json", &config("a", "config", "x"))]);
+        let with_dotdot = dir.path().join("sub").join("..");
+        let load = load_workspace_envelope(&with_dotdot, Some("P")).unwrap();
         assert_eq!(
             load.envelope.meta.workspace_id,
             dir.path().file_name().unwrap().to_string_lossy()

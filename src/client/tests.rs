@@ -301,6 +301,26 @@ fn client_debug_never_prints_config_values() {
 }
 
 #[test]
+fn builder_debug_never_prints_the_sdk_key() {
+    let b = builder_with_env(&[
+        ("QUONFIG_BACKEND_SDK_KEY", "env-key-hunter2"),
+        ("QUONFIG_ENVIRONMENT", "staging"),
+    ])
+    .sdk_key("builder-key-hunter2")
+    .environment("P");
+    let debug = format!("{b:?}");
+    assert!(!debug.contains("hunter2"), "{debug}");
+    assert!(debug.contains("<redacted>"), "{debug}");
+    assert!(debug.contains("QUONFIG_BACKEND_SDK_KEY"), "{debug}");
+    // Pretty form too.
+    let debug = format!("{b:#?}");
+    assert!(!debug.contains("hunter2"), "{debug}");
+    // No key set prints None.
+    let debug = format!("{:?}", Client::builder());
+    assert!(debug.contains("sdk_key: None"), "{debug}");
+}
+
+#[test]
 fn clones_share_one_client() {
     let dir = write_workspace(&[("feature-flags/flag.json", FLAG_PROD_STAGING)]);
     let client = builder()

@@ -128,12 +128,25 @@ impl Client {
 }
 
 /// Builds a [`Client`]. See [`Client::builder`].
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct ClientBuilder {
     sdk_key: Option<String>,
     datadir: Option<PathBuf>,
     environment: Option<String>,
     bootstrap_env: BootstrapEnv,
+}
+
+/// Prints the settings without the SDK key, so a logged or `dbg!`-ed
+/// builder never leaks it.
+impl std::fmt::Debug for ClientBuilder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClientBuilder")
+            .field("sdk_key", &self.sdk_key.as_ref().map(|_| "<redacted>"))
+            .field("datadir", &self.datadir)
+            .field("environment", &self.environment)
+            .field("bootstrap_env", &self.bootstrap_env)
+            .finish()
+    }
 }
 
 impl ClientBuilder {

@@ -77,6 +77,27 @@ fn value_unmarshal_json_array() {
     );
 }
 
+/// Divergence from Go, pinned on purpose: Go decodes json values into
+/// `interface{}`, where every number becomes float64, so 2^53+1 loses
+/// precision and `1.0` re-encodes as `1`. Rust keeps serde_json's exact
+/// numbers so `serde_json::from_value::<T>(get_json_or(..))` (plan section
+/// 5.3, D15) works for integer fields; a float64 `30.0` would not
+/// deserialize into a `u32`. Go `%v` formatting (D12) converts to f64 at
+/// format time instead.
+#[test]
+fn value_unmarshal_json_numbers_stay_exact() {
+    let Some(ValueData::Json(v)) =
+        data(r#"{"type":"json","value":{"big":9007199254740993,"neg":-5,"whole":1.0,"n":30}}"#)
+    else {
+        panic!("not json");
+    };
+    assert_eq!(v["big"].as_u64(), Some(9_007_199_254_740_993));
+    assert_eq!(v["neg"].as_i64(), Some(-5));
+    assert!(v["whole"].is_f64(), "{v}");
+    assert_eq!(v["whole"].as_f64(), Some(1.0));
+    assert_eq!(v["n"].as_u64(), Some(30));
+}
+
 #[test]
 fn value_unmarshal_json_rejects_string() {
     assert!(decode_stored_value(r#"{"type":"json","value":"{\"a\":1}"}"#).is_err());
