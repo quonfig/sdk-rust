@@ -17,6 +17,7 @@ pub(crate) mod regex_go;
 pub(crate) mod rfc3339;
 pub(crate) mod semver;
 
+use std::cell::Cell;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::config::{ConfigResponse, ConfigType, Rule, StoredValue, ValueType};
@@ -185,10 +186,24 @@ fn criterion_matches(c: &CompiledCriterion, tiers: &[&Contexts]) -> bool {
     }
 }
 
+thread_local! {
+    /// Set when an evaluation on this thread reached `IN_SEG` /
+    /// `NOT_IN_SEG`, so the conformance seam can report the case as
+    /// unsupported instead of passing it on the stub's answer.
+    static SEGMENT_REACHED: Cell<bool> = const { Cell::new(false) };
+}
+
 /// Segments resolve in milestone 3b; until then a segment reads as missing
-/// (`IN_SEG` false, `NOT_IN_SEG` true).
+/// (`IN_SEG` false, `NOT_IN_SEG` true) and the reach is recorded.
 fn missing_segment(_key: &str) -> Option<bool> {
+    SEGMENT_REACHED.with(|r| r.set(true));
     None
+}
+
+/// Whether an evaluation on this thread reached a segment criterion since
+/// the last call. Removed in milestone 3b.
+pub(crate) fn take_segment_reached() -> bool {
+    SEGMENT_REACHED.with(|r| r.replace(false))
 }
 
 /// Go `time.Now().UTC().UnixMilli()`.

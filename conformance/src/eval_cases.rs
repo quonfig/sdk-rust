@@ -147,6 +147,9 @@ pub fn run_case(case: &Value) -> Result<(), String> {
     let tiers = context_tiers(&case["contexts"])?;
     let refs: Vec<&Contexts> = tiers.iter().collect();
     let eval = evaluate(client()?, key, &refs);
+    if let Evaluation::Unsupported(what) = &eval {
+        return Err(format!("{what} is not supported yet"));
+    }
     let expected = &case["expected"];
 
     let got = if function == "enabled" {

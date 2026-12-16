@@ -139,6 +139,9 @@ pub enum Evaluation {
     NoMatch,
     /// A rule matched.
     Match(Matched),
+    /// The evaluation reached something the evaluator does not resolve
+    /// yet (segments, until milestone 3b), so its answer is not real.
+    Unsupported(&'static str),
 }
 
 /// A matched rule's value, before any typed-getter conversion.
@@ -190,7 +193,12 @@ pub fn evaluate(client: &crate::Client, key: &str, tiers: &[&crate::Contexts]) -
     let Some(cfg) = snapshot.configs.get(key) else {
         return Evaluation::NotFound;
     };
-    let Some(m) = cfg.evaluate(tiers) else {
+    crate::eval::take_segment_reached();
+    let matched = cfg.evaluate(tiers);
+    if crate::eval::take_segment_reached() {
+        return Evaluation::Unsupported("IN_SEG / NOT_IN_SEG (milestone 3b)");
+    }
+    let Some(m) = matched else {
         return Evaluation::NoMatch;
     };
     let value = match &m.value.data {
