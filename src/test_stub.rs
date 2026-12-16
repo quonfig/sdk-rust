@@ -263,7 +263,8 @@ fn serve(conn: &TcpStream, state: &(Mutex<State>, Condvar)) {
 fn peer_closed(conn: &TcpStream) -> bool {
     let _ = conn.set_nonblocking(true);
     let mut b = [0u8; 1];
-    let closed = matches!((&*conn).read(&mut b), Ok(0));
+    let mut reader: &TcpStream = conn;
+    let closed = matches!(reader.read(&mut b), Ok(0));
     let _ = conn.set_nonblocking(false);
     closed
 }

@@ -337,7 +337,7 @@ pub(crate) fn instance_hash() -> String {
     let mut b: [u8; 16] = std::array::from_fn(|_| fastrand::u8(..));
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
-    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    let h = aggregators::hex(&b);
     format!(
         "{}-{}-{}-{}-{}",
         &h[..8],

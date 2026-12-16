@@ -29,6 +29,15 @@ pub(crate) fn now_millis() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
+/// Lowercase hex of `bytes`.
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes.iter().fold(String::new(), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
 /// Go `Value.StringValue()`: a string as-is, anything else as `%v`.
 pub(crate) fn go_string_value(v: &StoredValue) -> String {
     let mut out = String::new();
@@ -78,8 +87,7 @@ pub(crate) fn go_string_value(v: &StoredValue) -> String {
 /// form, never of a resolved or decrypted value (Go `reportableValueFor`).
 pub(crate) fn redact(v: &StoredValue) -> String {
     let digest = Md5::digest(go_string_value(v).as_bytes());
-    let hex: String = digest.iter().take(3).map(|b| format!("{b:02x}")).collect();
-    format!("*****{}", &hex[..5])
+    format!("*****{}", &hex(&digest[..3])[..5])
 }
 
 /// Go `marshalSelectedValue`: bool, int, double, string and string list

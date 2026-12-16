@@ -159,8 +159,11 @@ impl Harness {
     fn dump(&self) -> String {
         crate::sync::lock(&self.logs)
             .iter()
-            .map(|(l, m)| format!("  {l} {m}\n"))
-            .collect()
+            .fold(String::new(), |mut s, (l, m)| {
+                use std::fmt::Write as _;
+                let _ = writeln!(s, "  {l} {m}");
+                s
+            })
     }
 }
 
