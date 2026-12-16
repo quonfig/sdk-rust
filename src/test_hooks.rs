@@ -90,6 +90,8 @@ pub struct TelemetryState {
     pub tick_running: bool,
     /// A POST is out.
     pub post_in_flight: bool,
+    /// POSTs started so far, the final one at close excluded.
+    pub posts_started: u64,
 }
 
 /// Telemetry test seams for [`crate::ClientBuilder::telemetry_test_hooks`].
@@ -202,6 +204,7 @@ impl Diagnostics {
             enabled: s.enabled,
             tick_running: s.tick_running,
             post_in_flight: s.post_in_flight,
+            posts_started: s.posts_started,
         }
     }
 

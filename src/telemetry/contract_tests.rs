@@ -106,7 +106,12 @@ impl Harness {
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
             let st = self.state();
-            if !st.tick_running || (st.post_in_flight && self.stub.holding() >= 1) {
+            // A POST the stub holds counts as settled, once the stub has
+            // seen every POST started (an old held request may linger).
+            let held = st.post_in_flight
+                && self.stub.holding() >= 1
+                && self.stub.post_count() as u64 >= st.posts_started;
+            if !st.tick_running || held {
                 return;
             }
             assert!(

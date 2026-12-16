@@ -58,6 +58,7 @@ pub(crate) struct DebugState {
     pub(crate) enabled: bool,
     pub(crate) tick_running: bool,
     pub(crate) post_in_flight: bool,
+    pub(crate) posts_started: u64,
 }
 
 #[derive(Debug)]
@@ -105,6 +106,8 @@ pub(crate) struct Worker {
     draining: bool,
     /// The POST in flight and the batch it carries.
     post: Option<(u64, JoinHandle<PostResult>)>,
+    /// POSTs started over the task's life (tests).
+    posts_started: u64,
     /// Flushes waiting for the current drain to end, each answered at its
     /// 5s deadline at the latest.
     flush_waiters: Vec<(Instant, Reply)>,
@@ -158,6 +161,7 @@ impl Worker {
             draining: false,
             post: None,
             flush_waiters: Vec::new(),
+            posts_started: 0,
             opts,
         }
     }
@@ -207,6 +211,7 @@ impl Worker {
                             enabled: !self.queue.disabled,
                             tick_running: self.draining,
                             post_in_flight: self.post.is_some(),
+                            posts_started: self.posts_started,
                         });
                     }
                     Some(Command::Close(reply)) => {
@@ -397,6 +402,7 @@ impl Worker {
             return;
         };
         let post = self.post_task(body, self.opts.timeout);
+        self.posts_started += 1;
         self.post = Some((id, tokio::spawn(post)));
     }
 
