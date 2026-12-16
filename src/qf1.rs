@@ -477,6 +477,10 @@ impl Keyset {
             ));
         }
         let okm = derive_okm(shared.as_bytes(), &ct.ephemeral, &held.public);
+        // aes-gcm's `zeroize` feature wipes the derived GHASH key on drop.
+        // The expanded AES round keys are not wiped: that needs the `aes`
+        // crate's own `zeroize` feature, a direct dependency the plan does
+        // not list. sdk-go wipes neither.
         let cipher = Aes256Gcm::new_from_slice(&okm[..32]).map_err(|_| {
             fail(
                 DecryptFailed,
