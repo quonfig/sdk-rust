@@ -8,6 +8,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use crate::config;
+use crate::qf1::Qf1ErrorClass;
 
 /// The type of a config value, as named in config files.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -131,6 +132,21 @@ pub enum EvalError {
         /// The environment variable.
         var: String,
     },
+    /// A qf1 secret could not be decrypted: no keyset, a key not held, a
+    /// tampered value, and so on (`class` says which). Only this read
+    /// fails. The message names the config, the class, the keyset and
+    /// fingerprints, never key material, the stored value or the
+    /// plaintext.
+    #[error("unable_to_decrypt: {detail}")]
+    #[non_exhaustive]
+    UnableToDecrypt {
+        /// The config key.
+        key: String,
+        /// Why, as the qf1 spec classifies it.
+        class: Qf1ErrorClass,
+        /// What failed: `config "<key>": qf1 <class>: <reason>`.
+        detail: String,
+    },
     /// Evaluation failed unexpectedly (a recovered panic).
     #[error("quonfig: evaluation of {key:?} failed")]
     #[non_exhaustive]
@@ -154,7 +170,9 @@ impl EvalError {
             Self::NotReady => ErrorCode::ProviderNotReady,
             Self::TypeMismatch { .. } => ErrorCode::TypeMismatch,
             Self::UnableToCoerce { .. } => ErrorCode::ParseError,
-            Self::MissingEnvVar { .. } | Self::General { .. } => ErrorCode::General,
+            Self::MissingEnvVar { .. } | Self::UnableToDecrypt { .. } | Self::General { .. } => {
+                ErrorCode::General
+            }
         }
     }
 }

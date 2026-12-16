@@ -41,6 +41,7 @@ dependencies = [
  "ctr",
  "ghash",
  "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -1024,12 +1025,14 @@ dependencies = [
 name = "quonfig-conformance"
 version = "0.0.0"
 dependencies = [
+ "base64 0.22.1",
  "flate2",
  "libtest-mimic",
  "quonfig",
  "serde",
  "serde_json",
  "serde_norway",
+ "sha2",
 ]
 
 [[package]]

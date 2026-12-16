@@ -14,6 +14,7 @@ use std::sync::Arc;
 use crate::config::{StoredValue, ValueData, ValueType};
 use crate::duration::parse_iso8601_duration;
 use crate::goparse::{self, ParseFloatError};
+use crate::qf1::{Qf1ErrorClass, Reader};
 
 /// How the client reads ENV_VAR values and qf1 keysets (plan section 5.1,
 /// `env_lookup`).
@@ -32,6 +33,8 @@ pub(crate) enum ResolveErrorKind {
     MissingEnvVar,
     /// Go `ErrUnableToCoerce`.
     UnableToCoerce,
+    /// Go `ErrUnableToDecrypt`: a qf1 secret did not decrypt.
+    UnableToDecrypt(Qf1ErrorClass),
 }
 
 impl ResolveErrorKind {
@@ -40,6 +43,7 @@ impl ResolveErrorKind {
         match self {
             Self::MissingEnvVar => "missing_env_var",
             Self::UnableToCoerce => "unable_to_coerce_env_var",
+            Self::UnableToDecrypt(_) => "unable_to_decrypt",
         }
     }
 }
@@ -98,6 +102,41 @@ pub(crate) fn resolve_value<'a>(
         value_type,
         data: Some(data),
         confidential: false,
+    }))
+}
+
+/// Go `runtimeResolver.resolveSecret`: a value of a `secret` config is
+/// decrypted lazily on every read, with no plaintext cache (qf1 spec 8).
+/// The result is a confidential string. A failure fails only this read
+/// (spec 9.3); its text names the config, the qf1 class, keyset and
+/// fingerprints, never key material, the payload or the plaintext (9.2).
+/// A value that is not a string is refused even when it holds a qf1
+/// string (spec 10.2: every secret value is type string); that failure
+/// reports class [`Qf1ErrorClass::Malformed`].
+pub(crate) fn resolve_secret(
+    value: &StoredValue,
+    config_key: &str,
+    secrets: &Reader,
+) -> Result<Cow<'static, StoredValue>, ResolveError> {
+    let decrypt_error = |class, detail: String| ResolveError {
+        kind: ResolveErrorKind::UnableToDecrypt(class),
+        var: String::new(),
+        message: format!("config {config_key:?}: {detail}"),
+    };
+    let (ValueType::String, Some(ValueData::String(stored))) = (&value.value_type, &value.data)
+    else {
+        return Err(decrypt_error(
+            Qf1ErrorClass::Malformed,
+            "secret value is not a qf1 string".to_owned(),
+        ));
+    };
+    let plain = secrets
+        .decrypt(stored)
+        .map_err(|e| decrypt_error(e.class, e.to_string()))?;
+    Ok(Cow::Owned(StoredValue {
+        value_type: ValueType::String,
+        data: Some(ValueData::String(plain)),
+        confidential: true,
     }))
 }
 

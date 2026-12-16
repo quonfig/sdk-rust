@@ -40,7 +40,7 @@ fastrand = "2.3.0"
 x25519-dalek = { version = "2.0.1", features = ["static_secrets", "zeroize"] }
 hkdf = "0.12.4"
 sha2 = "0.10.9"
-aes-gcm = "0.10.3"
+aes-gcm = { version = "0.10.3", features = ["zeroize"] }
 base64 = "0.22.1"
 md-5 = "0.10.6"
 zeroize = "1.8.2"

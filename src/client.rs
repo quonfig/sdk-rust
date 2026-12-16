@@ -25,6 +25,7 @@ use crate::context::Contexts;
 use crate::env::BootstrapEnv;
 use crate::error::BuildError;
 use crate::eval::Compiled;
+use crate::qf1::Reader;
 use crate::resolve::{EnvLookup, process_env_lookup};
 use crate::runtime::on_sdk_thread;
 use crate::sync::lock;
@@ -74,8 +75,11 @@ struct InstallState {
 pub(crate) struct Shared {
     pub(crate) snapshot: ArcSwapOption<Snapshot>,
     install: Mutex<InstallState>,
-    /// Reads ENV_VAR-provided values (and, from milestone 5, qf1 keysets).
+    /// Reads ENV_VAR-provided values.
     pub(crate) env_lookup: EnvLookup,
+    /// Decrypts qf1 secrets, reading keysets through `env_lookup`. It
+    /// outlives installs, so its keyset cache does too.
+    pub(crate) secrets: Reader,
     /// Whether getters may answer from the snapshot (Go `transport == nil
     /// || initialized`). A datadir client is ready from `build()`.
     pub(crate) ready: AtomicBool,
@@ -98,6 +102,7 @@ impl Shared {
         Self {
             snapshot: ArcSwapOption::empty(),
             install: Mutex::new(InstallState::default()),
+            secrets: Reader::new(Arc::clone(&env_lookup)),
             env_lookup,
             ready: AtomicBool::new(false),
             base_context: Contexts::new(),
