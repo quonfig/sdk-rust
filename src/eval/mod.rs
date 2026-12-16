@@ -12,7 +12,9 @@
 //! against the same context, through a [`ConfigSource`] (the snapshot's
 //! config map). The keys being evaluated above a segment form a path on the
 //! stack; a reference back into it is a cycle and reads as a missing
-//! segment (Go `evaluateConfig`'s `segPath`, qfg-9dxb.4). A matched
+//! segment (Go `evaluateConfig`'s `segPath`, qfg-9dxb.4). Unlike Go, a
+//! path longer than [`MAX_SEGMENT_DEPTH`] also reads as missing, so a long
+//! acyclic chain cannot overflow a fixed-size thread stack. A matched
 //! `weighted_values` value is resolved to one variant ([`weighted`]).
 
 pub(crate) mod operators;
@@ -99,12 +101,22 @@ impl ConfigSource for NoConfigs {
     }
 }
 
+/// How many `IN_SEG` / `NOT_IN_SEG` links one evaluation follows. A
+/// reference past it reads as a missing segment, the same as a cycle.
+/// Go's goroutine stacks grow, so sdk-go has no cap; a Rust thread's stack
+/// is fixed (2 MiB for spawned and tokio worker threads) and overflowing it
+/// aborts the process, so an unbounded acyclic chain must stop somewhere.
+/// Real workspaces nest segments a few levels deep.
+pub(crate) const MAX_SEGMENT_DEPTH: usize = 64;
+
 /// The keys of the configs being evaluated above the current one through
 /// `IN_SEG` / `NOT_IN_SEG`, innermost first. Lives on the stack, so a
 /// config that never references a segment pays nothing for it.
 #[derive(Clone, Copy)]
 struct SegPath<'p> {
     key: &'p str,
+    /// Links from the top config down to this one (the first is 1).
+    depth: usize,
     parent: Option<&'p SegPath<'p>>,
 }
 
@@ -293,7 +305,8 @@ impl Compiled {
 
     /// Go's segment resolver: `Some(member)` for a segment that matched a
     /// rule, `None` for a missing segment, one with no matching rule, or a
-    /// reference back into the current path (a cycle).
+    /// reference back into the current path (a cycle), or a reference past
+    /// [`MAX_SEGMENT_DEPTH`] links.
     fn segment(
         &self,
         segment_key: &str,
@@ -304,9 +317,14 @@ impl Compiled {
         if segment_key == &*self.key || path_contains(path, segment_key) {
             return None;
         }
+        let depth = path.map_or(0, |p| p.depth) + 1;
+        if depth > MAX_SEGMENT_DEPTH {
+            return None;
+        }
         let segment = configs.config(segment_key)?;
         let child = SegPath {
             key: &self.key,
+            depth,
             parent: path,
         };
         let m = segment.evaluate_path(tiers, configs, Some(&child), false)?;

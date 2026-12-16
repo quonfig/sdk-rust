@@ -936,3 +936,47 @@ fn empty_weighted_list_stays_unresolved() {
     assert_ne!(m.reason, EvalReason::Split);
     assert!(matches!(m.value.data, Some(ValueData::WeightedValues(_))));
 }
+
+/// A chain `flag -> seg-1 -> ... -> seg-n` whose last segment matches
+/// everyone.
+fn segment_chain(n: usize) -> (Compiled, Store) {
+    let mut segs: Vec<Compiled> = (1..n)
+        .map(|i| seg_ref(&format!("seg-{i}"), &format!("seg-{}", i + 1)))
+        .collect();
+    segs.push(compiled(serde_json::json!({
+        "key": format!("seg-{n}"), "type": "segment", "valueType": "bool",
+        "default": {"rules": [{"criteria": [{"operator": "ALWAYS_TRUE"}],
+            "value": {"type": "bool", "value": true}}]}
+    })));
+    let flag = bool_config(
+        "flag",
+        "feature_flag",
+        serde_json::json!([in_seg("IN_SEG", "seg-1")]),
+    );
+    (flag, store(segs))
+}
+
+/// A chain up to `MAX_SEGMENT_DEPTH` segments deep resolves; one link
+/// more reads as a missing segment, like a cycle. Rust threads have a
+/// fixed stack, so an unbounded chain would abort the process where Go's
+/// growable stack only slows down.
+#[test]
+fn segment_chain_depth_is_capped() {
+    let (flag, s) = segment_chain(MAX_SEGMENT_DEPTH);
+    assert!(bool_of(eval_in(&flag, &s, &[])), "chain at the cap");
+    let (flag, s) = segment_chain(MAX_SEGMENT_DEPTH + 1);
+    assert!(!bool_of(eval_in(&flag, &s, &[])), "chain past the cap");
+}
+
+/// A very long acyclic chain does not overflow a small thread stack.
+#[test]
+fn segment_long_chain_does_not_overflow_stack() {
+    let (flag, s) = segment_chain(20_000);
+    let member = std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(move || bool_of(eval_in(&flag, &s, &[])))
+        .unwrap()
+        .join()
+        .unwrap();
+    assert!(!member);
+}
