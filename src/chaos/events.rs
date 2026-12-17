@@ -17,16 +17,19 @@ pub(crate) const HTTP_STATUS_SKIP_REASON: &str = "sse_http_status/http_status ne
 const PROCESS_ACTIONS: &[&str] = &["kill_sse_proxy"];
 
 /// Validates the single-upstream rig's events. `Err` for an event shape
-/// the rig does not know (the scenario fails); `Ok(Some(reason))` for a
-/// known shape this TCP-only rig deliberately cannot apply (the scenario is
-/// SKIPPED, never PASS); `Ok(None)` when every event can run.
+/// the rig does not know (the scenario fails), including an inject with
+/// more than one fault key; `Ok(Some(reason))` for a known shape this
+/// TCP-only rig deliberately cannot apply (an inject whose only fault key
+/// is `sse_http_status` or `http_status`: the scenario is SKIPPED, never
+/// PASS); `Ok(None)` when every event can run.
 pub(crate) fn validate_events(events: &[Event]) -> Result<Option<String>, String> {
     let mut skip = None;
     let mut injected = HashSet::new();
     for (i, ev) in events.iter().enumerate() {
         match (&ev.inject, &ev.clear, &ev.process) {
             (Some(inj), None, None) => {
-                if inj.sse_http_status.is_some() || inj.http_status.is_some() {
+                let keys = fault_keys(inj);
+                if matches!(keys.as_slice(), ["sse_http_status"] | ["http_status"]) {
                     skip.get_or_insert_with(|| HTTP_STATUS_SKIP_REASON.to_owned());
                 } else if !single_rig_alias(inj) {
                     return Err(format!(

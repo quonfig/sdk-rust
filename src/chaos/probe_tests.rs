@@ -339,11 +339,12 @@ fn sdk_log_callback_regex_matches_the_callback_panic_line() {
     c.close();
 }
 
-/// 08-auth-failure (not run by any rig yet: it needs an HTTP-aware fault
-/// proxy): `client.sdkLog('error', /401|unauthor/i) == 1`. A rejected key
-/// logs exactly one ERROR naming the 401.
+/// `client.sdkLog('error', /401|unauthor/i) == 1` against the init path
+/// only: a key rejected at boot logs exactly one ERROR naming the 401 (the
+/// init `SDK key rejected` line). Scenario 08's mid-life revocation is a
+/// different code path; see the next test.
 #[test]
-fn sdk_log_auth_regex_matches_the_rejected_key_line() {
+fn sdk_log_auth_regex_matches_the_init_rejected_key_line() {
     let p = Probe::new();
     let srv = HttpStub::start(|_| StubReply::status(401));
     let c = builder(&p, srv.url())
@@ -355,5 +356,79 @@ fn sdk_log_auth_regex_matches_the_rejected_key_line() {
     let expr = "client.sdkLog('error', /401|unauthor/i) == 1";
     let (v, why) = eval(expr, &p);
     assert_eq!(v, Verdict::Pass, "{why}\nlines: {:#?}", p.log_lines());
+    c.close();
+}
+
+/// 08-auth-failure (not run by any rig yet: it needs an HTTP-aware fault
+/// proxy), its mid-life path: the client boots on a 200, then the key is
+/// revoked and both the config fetch and SSE answer 401. The fallback
+/// poller engages, its cycle is rejected, the client enters auth-failed,
+/// and the probe sees exactly one matching ERROR, held across several
+/// auth-failed probes. Background waits run at 1/2000 (the auth rig's
+/// clock), so the 120s engage and the 150-300s probes take milliseconds.
+#[test]
+fn sdk_log_auth_regex_matches_one_error_after_a_mid_life_revocation() {
+    use std::sync::atomic::AtomicBool;
+    let revoked = Arc::new(AtomicBool::new(false));
+    let r = Arc::clone(&revoked);
+    let srv = HttpStub::start(move |req| {
+        if r.load(Ordering::Acquire) {
+            return StubReply::status(401);
+        }
+        if is_config(&req.line) {
+            return StubReply::json(envelope(1, "v1"));
+        }
+        let r = Arc::clone(&r);
+        StubReply::stream(move |s: &mut StubStream| {
+            // A frame makes the stream connected (the SSE connected edge).
+            s.write(format!("data: {}\n\n", envelope(1, "v1")).as_bytes());
+            while !s.done() && !r.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        })
+    });
+    let p = Probe::new();
+    let mut b = builder(&p, srv.url()).fallback_poll(true, Duration::from_secs(60));
+    b.delivery_hooks.wait = WaitHook::default().mapped(Arc::new(|_, d| d / 2000));
+    let c = b.build().expect("build");
+    p.bind_returned_client(c.clone());
+    let connected = "client.connectionState() == 'connected'";
+    assert!(
+        poll_until(Duration::from_secs(5), || eval(connected, &p).0
+            == Verdict::Pass),
+        "never connected: {}",
+        eval(connected, &p).1
+    );
+    let expr = "client.sdkLog('error', /401|unauthor/i) == 1";
+    let none = "client.sdkLog('error', /401|unauthor/i) == 0";
+    let (v, why) = eval(none, &p);
+    assert_eq!(v, Verdict::Pass, "ERROR before the revocation: {why}");
+
+    revoked.store(true, Ordering::Release);
+    let entered =
+        "client.connectionState() == 'disconnected' AND client.fallbackPollerActive() == false";
+    assert!(
+        poll_until(Duration::from_secs(10), || {
+            eval(entered, &p).0 == Verdict::Pass && eval(expr, &p).0 == Verdict::Pass
+        }),
+        "never entered auth-failed with one ERROR: {} / {}\nlines: {:#?}",
+        eval(entered, &p).1,
+        eval(expr, &p).1,
+        p.log_lines()
+    );
+    let hits = srv.hits();
+    // Hold: 1s is several auth-failed probes (75-150ms each here).
+    let until = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < until {
+        let (v, why) = eval(expr, &p);
+        assert_eq!(v, Verdict::Pass, "{why}\nlines: {:#?}", p.log_lines());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        srv.hits() > hits,
+        "no auth-failed probe reached the server during the hold"
+    );
+    let (v, why) = eval(entered, &p);
+    assert_eq!(v, Verdict::Pass, "left auth-failed: {why}");
     c.close();
 }

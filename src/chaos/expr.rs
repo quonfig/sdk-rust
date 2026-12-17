@@ -381,13 +381,11 @@ fn eval_leaf(expr: &str, ec: &mut EvalCtx<'_>) -> ExprResult {
         };
     }
     if let Some(m) = PROC_ALIVE.captures(expr) {
-        return match p.process_still_alive() {
-            Ok(got) => ExprResult::leaf(
-                got == (&m[1] == "true"),
-                format!("processStillAlive={got} want {}", &m[1]),
-            ),
-            Err(e) => no_client(&e),
-        };
+        let got = p.process_still_alive();
+        return ExprResult::leaf(
+            got == (&m[1] == "true"),
+            format!("processStillAlive={got} want {}", &m[1]),
+        );
     }
     if let Some(m) = LAST_REFRESH.captures(expr) {
         return match p.last_successful_refresh_ms() {

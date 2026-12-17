@@ -9,7 +9,7 @@
 //! (the init call's state, `on_config_update` events after init returned)
 //! and the SDK's own log lines, for `sdkLog`.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use regex::Regex;
 
@@ -79,9 +79,18 @@ impl Probe {
 
     /// The `on_config_update` callback the runner installs: one SDK-fired
     /// update event, counted only once the init call has returned.
+    ///
+    /// It holds the probe weakly: the probe holds the client, so a strong
+    /// probe inside the client's own callback would be a cycle that keeps
+    /// the client and its threads alive after a scenario drops its handles
+    /// (for example when it panics before `close()`).
     pub(crate) fn config_update_hook(self: &Arc<Self>) -> impl Fn() + Send + Sync + 'static {
-        let p = Arc::clone(self);
-        move || p.record_ready_event()
+        let p: Weak<Self> = Arc::downgrade(self);
+        move || {
+            if let Some(p) = p.upgrade() {
+                p.record_ready_event();
+            }
+        }
     }
 
     pub(crate) fn set_init_state(&self, s: &str) {
@@ -212,8 +221,12 @@ impl Probe {
     /// construction because an unrecovered goroutine panic aborts the
     /// whole test binary; in Rust a panic ends only the thread it hit, and
     /// the process lives on, so the probe asks the threads themselves.
-    pub(crate) fn process_still_alive(&self) -> Result<bool, NoClient> {
-        Ok(self.client()?.sdk_threads_alive())
+    ///
+    /// Unlike every other `client.<getter>`, it does not fail with no
+    /// client object: Go's takes no client and is always true, and with no
+    /// client there are no SDK threads, so none has died.
+    pub(crate) fn process_still_alive(&self) -> bool {
+        self.client().map_or(true, |c| c.sdk_threads_alive())
     }
 
     pub(crate) fn ready(&self) -> Result<bool, NoClient> {

@@ -339,7 +339,7 @@ fn get_string_with_no_client_fails() {
 }
 
 /// Every client.<getter> leaf fails with no client object, naming it; none
-/// answers a default.
+/// answers a default. `processStillAlive()` is the exception (next test).
 #[test]
 fn every_client_leaf_fails_with_no_client() {
     let p = Probe::new();
@@ -351,7 +351,6 @@ fn every_client_leaf_fails_with_no_client() {
         "client.configInstallCount() == 0",
         "client.sseFailedOverToSecondary() == false",
         "client.fallbackPollerActive() == false",
-        "client.processStillAlive() == true",
         "client.lastSuccessfulRefresh() >= (now() - 70000)",
         "client.sdkMetric('quonfig_sse_connect_attempts_total') == 0",
         "client.sdkMetricRise('quonfig_sse_connect_attempts_total') == 0",
@@ -360,6 +359,104 @@ fn every_client_leaf_fails_with_no_client() {
         assert_eq!(r.verdict, Verdict::Fail, "{expr}");
         assert!(r.why.contains("no client object"), "{expr}: {}", r.why);
     }
+}
+
+/// sdk-go `processStillAlive()` takes no client and is always true. With
+/// no client object there are no SDK threads, so none has died: the leaf
+/// answers true, so an init-failure row such as `initState() == 'raised'
+/// AND processStillAlive() == true` passes as it does on Go.
+#[test]
+fn process_still_alive_is_true_with_no_client() {
+    let p = Probe::new();
+    p.set_init_state("raised");
+    let r = eval(
+        "client.initState() == 'raised' AND client.processStillAlive() == true",
+        &p,
+    );
+    assert_eq!(r.verdict, Verdict::Pass, "{}", r.why);
+    let r = eval("client.processStillAlive() == false", &p);
+    assert_eq!(r.verdict, Verdict::Fail, "{}", r.why);
+}
+
+/// The `on_config_update` hook must not keep the probe alive: the probe
+/// holds the client, and a strong probe inside the client's own callback
+/// would be a cycle that keeps the client (and its threads) alive after
+/// every other handle is dropped.
+#[test]
+fn config_update_hook_holds_the_probe_weakly() {
+    let p = Probe::new();
+    let hook = p.config_update_hook();
+    assert_eq!(Arc::strong_count(&p), 1, "the hook holds a strong probe");
+    p.set_init_state("returned");
+    hook();
+    assert_eq!(p.ready_event_count(), 1, "the hook no longer records");
+    let w = Arc::downgrade(&p);
+    drop(p);
+    assert!(w.upgrade().is_none());
+    hook(); // a hook outliving its probe is a no-op
+}
+
+/// Splits an assert into its leaves (through every OR and AND), so a
+/// vocabulary check sees each one: `evaluate` stops an AND at the first
+/// FAIL and would never parse the leaves after it.
+fn leaves(expr: &str) -> Vec<&str> {
+    split_outside_literals(expr.trim(), " OR ")
+        .into_iter()
+        .flat_map(|o| split_outside_literals(o.trim(), " AND "))
+        .map(str::trim)
+        .collect()
+}
+
+/// The vocabulary errors among `expr`'s leaves, each evaluated on its own.
+fn vocabulary_gaps(expr: &str, p: &Probe) -> Vec<String> {
+    leaves(expr)
+        .into_iter()
+        .map(|leaf| eval(leaf, p).why)
+        .filter(|why| {
+            [
+                "unrecognized expression",
+                "unknown sdkMetric",
+                "bad regex",
+                "unknown log level",
+            ]
+            .iter()
+            .any(|m| why.contains(m))
+        })
+        .collect()
+}
+
+/// The vocabulary check reaches a leaf behind a failing one, and an
+/// unknown sdkMetric name (which needs a client object to be looked up).
+#[test]
+fn vocabulary_check_sees_every_leaf() {
+    let (_dir, c) = datadir_client(None);
+    let p = Probe::new();
+    p.bind_returned_client(c.clone());
+    for (expr, want) in [
+        (
+            "client.connectionState() == 'nope' AND client.bogus() == 1",
+            "unrecognized expression",
+        ),
+        (
+            "client.ready() == false OR client.connectionState() == 'x' AND client.sdkMetric('quonfig_nope_total') == 0",
+            "unknown sdkMetric",
+        ),
+        ("client.sdkLog('loud', /x/) == 0", "unknown log level"),
+    ] {
+        let gaps = vocabulary_gaps(expr, &p);
+        assert!(
+            gaps.iter().any(|g| g.contains(want)),
+            "{expr}: gaps {gaps:?}"
+        );
+    }
+    assert_eq!(
+        vocabulary_gaps(
+            "client.connectionState() == 'disconnected' AND client.fallbackPollerActive() == false",
+            &p
+        ),
+        Vec::<String>::new()
+    );
+    c.close();
 }
 
 // --- sdkMetricRise (ITD chaos/README.md) -----------------------------------
@@ -699,13 +796,17 @@ tests:
 }
 
 /// Every scenario in the pinned ITD loads under the strict loader, its
-/// events pass the rig's validation, and every assert is in the vocabulary.
-/// At least one carries after_ms and one not_applicable, so those fields
-/// are really decoded.
+/// events pass the rig's validation, and every leaf of every assert is in
+/// the vocabulary (each leaf evaluated on its own against a probe holding a
+/// datadir client, so a leaf after a failing one is still parsed and an
+/// unknown sdkMetric name is reported). At least one carries after_ms and
+/// one not_applicable, so those fields are really decoded.
 #[test]
 fn loader_parses_pinned_scenarios() {
     let root = crate::testitd::itd_path(&["chaos"]);
+    let (_dir, c) = datadir_client(None);
     let p = Probe::new();
+    p.bind_returned_client(c.clone());
     let (mut saw_after, mut saw_na, mut files) = (false, false, 0);
     for dir in [
         "scenarios",
@@ -745,12 +846,11 @@ fn loader_parses_pinned_scenarios() {
                 for e in &run.expectations {
                     saw_after |= e.after_ms > 0;
                     saw_na |= e.not_applicable.is_some();
-                    let r = eval(&e.assert, &p);
+                    let gaps = vocabulary_gaps(&e.assert, &p);
                     assert!(
-                        !r.why.contains("unrecognized expression"),
-                        "{name}: {:?} is outside the vocabulary: {}",
-                        e.assert,
-                        r.why
+                        gaps.is_empty(),
+                        "{name}: {:?} is outside the vocabulary: {gaps:?}",
+                        e.assert
                     );
                 }
             }
@@ -763,6 +863,7 @@ fn loader_parses_pinned_scenarios() {
     );
     assert!(saw_after, "no pinned scenario carries after_ms");
     assert!(saw_na, "no pinned scenario carries not_applicable");
+    c.close();
 }
 
 // --- event validation (chaos_event_validate_test.go) -----------------------
@@ -839,6 +940,37 @@ fn event_validation() {
             inject(|i| i.http_status = Some(401)),
             false,
             true,
+        ),
+        (
+            "sse_http_status with a second fault key",
+            inject(|i| {
+                i.sse_http_status = Some(401);
+                i.sse_down_ms = Some(1000);
+            }),
+            true,
+            false,
+        ),
+        (
+            "http_status with a toxic",
+            inject(|i| {
+                i.http_status = Some(401);
+                i.proxy = "http".into();
+                i.toxic = Some(Toxic {
+                    kind: "latency".into(),
+                    ..Toxic::default()
+                });
+            }),
+            true,
+            false,
+        ),
+        (
+            "both status keys in one inject",
+            inject(|i| {
+                i.sse_http_status = Some(401);
+                i.http_status = Some(401);
+            }),
+            true,
+            false,
         ),
         ("known process", process("kill_sse_proxy"), false, false),
         (
