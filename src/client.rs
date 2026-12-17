@@ -348,6 +348,31 @@ impl Shared {
         }
     }
 
+    /// The close path's stop of the background workers (Go `Close`):
+    /// takes the SSE worker and the supervisor out of their slots and
+    /// returns a future, to run on the SDK runtime, that stops SSE (up to
+    /// 5s) and then the supervisor (up to 5s). Waiting means an in-flight
+    /// fetch cycle has finished its install before close returns.
+    fn take_workers_for_close(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let sse = lock(&self.sse).take();
+        let sup = lock(&self.supervisor).take();
+        // Signal both now, so they wind down together.
+        if let Some(h) = &sse {
+            h.stop();
+        }
+        if let Some(s) = &sup {
+            s.signal_stop();
+        }
+        async move {
+            if let Some(h) = sse {
+                h.stop_and_wait().await;
+            }
+            if let Some(s) = sup {
+                s.stop().await;
+            }
+        }
+    }
+
     /// `worker_restart_total{layer}` of the supervisor (layer 2).
     #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn supervisor_restarts(&self, layer: u8) -> u64 {
@@ -527,6 +552,11 @@ pub(crate) struct Tasks {
 /// clock; this only guards against a stalled runtime.
 const TELEMETRY_REPLY_BOUND: Duration = Duration::from_secs(10);
 
+/// How long a blocking `close()` waits, in real time, for the background
+/// workers to stop. SSE and the supervisor each bound their own wait to 5s
+/// on the SDK clock; this only guards against a stalled runtime.
+const WORKER_STOP_BOUND: Duration = Duration::from_secs(15);
+
 impl Tasks {
     /// Starts the SDK runtime.
     fn start(runtime: RuntimeOptions) -> Result<Self, String> {
@@ -571,6 +601,26 @@ impl Tasks {
             .map_err(|_| "the telemetry task did not start".to_owned())?;
         self.telemetry = Some(commands);
         Ok(())
+    }
+
+    /// Runs the close path's worker stop on the SDK runtime and blocks
+    /// until it has finished (bounded).
+    fn stop_workers(&self, stop: impl std::future::Future<Output = ()> + Send + 'static) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.rt.spawn(async move {
+            stop.await;
+            let _ = tx.send(());
+        });
+        let _ = rx.recv_timeout(WORKER_STOP_BOUND);
+    }
+
+    /// [`Self::stop_workers`] without blocking the caller's thread. The
+    /// wait runs on the SDK runtime, so this works on any executor.
+    async fn stop_workers_async(
+        &self,
+        stop: impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
+        let _ = self.rt.spawn(stop).await;
     }
 
     /// The final telemetry send, then the runtime stops (P8). Blocking
@@ -650,8 +700,18 @@ impl Handle {
         let first = !self.closed.swap(true, Ordering::AcqRel);
         if first {
             self.shared.ready_latch.close();
-            self.shared.stop_sse();
-            self.shared.stop_supervisor();
+            match &self.tasks {
+                // Go `Close`: SSE and the supervisor are stopped and waited
+                // for (bounded) before the final telemetry send.
+                Some(t) if !on_sdk_thread() => {
+                    t.stop_workers(self.shared.take_workers_for_close());
+                }
+                // On an SDK thread waiting could deadlock: signal only.
+                _ => {
+                    self.shared.stop_sse();
+                    self.shared.stop_supervisor();
+                }
+            }
             if let Some(cb) = &self.shared.callbacks {
                 cb.stop();
             }
@@ -901,7 +961,11 @@ impl Client {
     /// call from inside `on_config_update`. Getters keep answering from the
     /// config the client holds.
     ///
-    /// With telemetry on, `close()` first sends the current telemetry
+    /// It first stops the SSE stream and the fallback poller and waits for
+    /// each to exit (at most 5 seconds each), so a config fetch in flight
+    /// has finished before `close()` returns.
+    ///
+    /// With telemetry on, `close()` then sends the current telemetry
     /// window in one POST bounded by 5 seconds; batches kept from earlier
     /// failed sends are abandoned.
     pub fn close(&self) {
@@ -917,8 +981,11 @@ impl Client {
         let first = !h.closed.swap(true, Ordering::AcqRel);
         if first {
             h.shared.ready_latch.close();
-            h.shared.stop_sse();
-            h.shared.stop_supervisor();
+            let stop = h.shared.take_workers_for_close();
+            match &h.tasks {
+                Some(t) => t.stop_workers_async(stop).await,
+                None => drop(stop),
+            }
             if let Some(cb) = &h.shared.callbacks {
                 cb.stop();
             }

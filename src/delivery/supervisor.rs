@@ -121,7 +121,6 @@ impl Supervisor {
 
     /// Signals the stop and waits for every worker, up to the stop
     /// timeout. False (after one WARN) when a worker did not exit in time.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn stop(&self) -> bool {
         self.signal_stop();
         let tasks = std::mem::take(&mut *lock(&self.tasks));

@@ -418,3 +418,88 @@ fn customer_global_context_wins_on_collision() {
     assert!(!c.is_enabled("dev.flag", None));
     assert!(c.shared().base_context.named("app").is_some());
 }
+
+/// A delivery client (polling mode, poller off) whose supervisor is
+/// replaced by one running a worker that takes 300ms to exit after the
+/// stop signal and then sets the returned flag: an in-flight fetch cycle
+/// finishing its install.
+fn client_with_slow_worker() -> (crate::test_stub::HttpStub, Client, Arc<AtomicBool>) {
+    use crate::delivery::supervisor::{Supervisor, SupervisorConfig, Worker};
+    let srv = crate::test_stub::HttpStub::start(|r| {
+        if r.line.contains("/api/v2/configs") {
+            return crate::test_stub::StubReply::json(crate::delivery::sse::tests::envelope_json(
+                1, "v1",
+            ));
+        }
+        crate::test_stub::StubReply::status(503)
+    });
+    let client = Client::builder()
+        .sdk_key("test-key")
+        .api_urls([srv.url()])
+        .all_telemetry_disabled()
+        .quonfig_user_context(false)
+        .init_timeout(Duration::from_secs(5))
+        .sse(false)
+        .fallback_poll(false, Duration::from_secs(60))
+        .with_bootstrap_env(env_map(&[]))
+        .build()
+        .expect("build");
+    let done = Arc::new(AtomicBool::new(false));
+    let running = Arc::new(AtomicBool::new(false));
+    let (flag, up) = (Arc::clone(&done), Arc::clone(&running));
+    let sup = Supervisor::new(
+        SupervisorConfig::default(),
+        vec![Worker {
+            layer: 2,
+            run: Arc::new(move |mut stop| {
+                let (flag, up) = (Arc::clone(&flag), Arc::clone(&up));
+                Box::pin(async move {
+                    up.store(true, Ordering::SeqCst);
+                    crate::delivery::sse::stopped(&mut stop).await;
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    flag.store(true, Ordering::SeqCst);
+                    Ok(())
+                })
+            }),
+        }],
+    );
+    let h = &client.handle;
+    // The background workers start after init, on the SDK runtime; wait
+    // for them so that start cannot overwrite the replacement below.
+    assert!(poll_true(|| lock(&h.shared.supervisor).is_some()));
+    let rt = h
+        .tasks
+        .as_ref()
+        .expect("a delivery client has a runtime")
+        .rt
+        .clone();
+    sup.start(&rt);
+    if let Some(old) = lock(&h.shared.supervisor).replace(sup) {
+        old.signal_stop();
+    }
+    // A worker that has not started yet has nothing in flight; wait until
+    // this one runs.
+    assert!(poll_true(|| running.load(Ordering::SeqCst)));
+    (srv, client, done)
+}
+
+#[test]
+fn close_waits_for_the_supervised_workers() {
+    let (_srv, client, done) = client_with_slow_worker();
+    client.close();
+    assert!(
+        done.load(Ordering::SeqCst),
+        "close() returned before the supervised worker exited"
+    );
+}
+
+#[test]
+fn close_async_waits_for_the_supervised_workers() {
+    let (_srv, client, done) = client_with_slow_worker();
+    // Not a tokio executor: close_async works on any executor.
+    futures::executor::block_on(client.close_async());
+    assert!(
+        done.load(Ordering::SeqCst),
+        "close_async() returned before the supervised worker exited"
+    );
+}

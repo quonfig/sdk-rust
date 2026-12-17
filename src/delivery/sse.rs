@@ -129,15 +129,26 @@ impl SseConfig {
 #[derive(Debug)]
 pub(crate) struct SseHandle {
     stop: watch::Sender<bool>,
-    #[cfg_attr(not(test), allow(dead_code))]
     task: tokio::task::JoinHandle<()>,
 }
+
+/// How long [`SseHandle::stop_and_wait`] waits for the worker (Go
+/// `sseClient.Stop`).
+pub(crate) const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 impl SseHandle {
     /// Signals the worker to stop; it ends the connection and reports a
     /// final disconnected edge.
     pub(crate) fn stop(&self) {
         self.stop.send_replace(true);
+    }
+
+    /// Signals the stop and waits for the worker to exit, up to
+    /// [`STOP_TIMEOUT`] (Go `sseClient.Stop`: a wedged worker must not
+    /// deadlock close). Runs on the SDK runtime.
+    pub(crate) async fn stop_and_wait(self) {
+        self.stop();
+        let _ = tokio::time::timeout(STOP_TIMEOUT, self.task).await;
     }
 
     /// Whether the worker task has exited.
