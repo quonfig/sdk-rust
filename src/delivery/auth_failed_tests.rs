@@ -15,7 +15,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use log::Level;
@@ -153,10 +153,15 @@ impl Inner {
     }
 }
 
+/// One rig at a time: each runs a reconnect storm at compressed time, and
+/// several in parallel starve the rest of the suite on a small CI runner.
+static SERIAL: Mutex<()> = Mutex::new(());
+
 struct Rig {
     inner: Arc<Inner>,
     _servers: Vec<HttpStub>,
     client: Client,
+    _serial: MutexGuard<'static, ()>,
 }
 
 impl Drop for Rig {
@@ -181,6 +186,7 @@ impl Rig {
         leg: impl Fn(usize, u32) -> Resp + Send + Sync + 'static,
         configure: impl FnOnce(ClientBuilder) -> ClientBuilder,
     ) -> Self {
+        let serial = lock(&SERIAL);
         let inner = Arc::new(Inner {
             events: Mutex::default(),
             logs: Arc::default(),
@@ -251,6 +257,7 @@ impl Rig {
             inner,
             _servers: servers,
             client,
+            _serial: serial,
         }
     }
 
@@ -266,7 +273,7 @@ impl Rig {
             if cond(&ev) {
                 return ev;
             }
-            std::thread::sleep(Duration::from_millis(2));
+            std::thread::sleep(Duration::from_millis(10));
         }
         panic!(
             "timed out waiting for {what}; events:\n{}",
