@@ -19,9 +19,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior};
 
-use super::aggregators::{
-    EvalMatch, EvalSummaries, Event, Examples, Failover, Payload, Shapes, redact,
-};
+use super::aggregators::{EvalMatch, EvalSummaries, Event, Examples, Payload, Shapes, redact};
 use super::fingerprint::Fingerprint;
 use super::transport::{Queue, StatusClass, classify};
 use super::{
@@ -97,13 +95,14 @@ pub(crate) struct Worker {
     rx: Receiver<Item>,
     opts: Options,
     http: reqwest::Client,
-    endpoint: Arc<str>,
+    /// The endpoint without URL userinfo, which reqwest would turn into a
+    /// second Authorization header; the SDK key is the only credential.
+    post_url: Arc<str>,
     auth: Arc<str>,
     instance_hash: String,
     summaries: Option<EvalSummaries>,
     shapes: Option<Shapes>,
     examples: Option<Examples>,
-    pub(crate) failover: Failover,
     queue: Queue,
     recorded: HashMap<Fingerprint, Option<std::time::Instant>>,
     recorded_dirty: bool,
@@ -125,7 +124,7 @@ impl Worker {
         opts: Options,
         http: reqwest::Client,
     ) -> Self {
-        let endpoint: Arc<str> = format!("{}/api/v1/telemetry/", opts.url).into();
+        let endpoint = format!("{}/api/v1/telemetry/", opts.url);
         let auth = format!(
             "Basic {}",
             base64::engine::general_purpose::STANDARD.encode(format!("1:{}", opts.sdk_key))
@@ -144,7 +143,7 @@ impl Worker {
         });
         let queue = Queue::new(
             opts.log.clone(),
-            endpoint.to_string(),
+            endpoint.clone(),
             opts.max_retained_batches,
             opts.max_retained_bytes,
             opts.max_retained_age,
@@ -154,12 +153,11 @@ impl Worker {
             rx,
             http,
             auth: auth.into(),
-            endpoint,
+            post_url: crate::delivery::strip_userinfo(&endpoint).into(),
             instance_hash: super::instance_hash(),
             summaries,
             shapes,
             examples,
-            failover: Failover::default(),
             queue,
             recorded: HashMap::new(),
             recorded_dirty: false,
@@ -355,7 +353,7 @@ impl Worker {
             self.summaries.as_mut().and_then(EvalSummaries::take),
             self.shapes.as_mut().and_then(Shapes::take),
             self.examples.as_mut().and_then(Examples::take),
-            self.failover.take(),
+            self.rec.failover.take(),
         ]
         .into_iter()
         .flatten()
@@ -517,7 +515,7 @@ impl Worker {
     ) -> impl std::future::Future<Output = PostResult> + Send + 'static {
         let req = self
             .http
-            .post(&*self.endpoint)
+            .post(&*self.post_url)
             .header("Content-Type", "application/json")
             .header("X-Quonfig-SDK-Version", crate::SDK_VERSION_HEADER)
             .header("Authorization", &*self.auth)

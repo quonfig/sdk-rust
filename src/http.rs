@@ -34,3 +34,13 @@ pub(crate) fn telemetry_client(connect_timeout: Duration) -> Result<reqwest::Cli
         .build()
         .map_err(|e| e.to_string())
 }
+
+/// The config-fetch client. Every leg is bounded by the hedge abort on the
+/// SDK runtime's clock, so no client-level timeout is set.
+pub(crate) fn config_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .tls_backend_preconfigured(tls_config()?)
+        .pool_idle_timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| e.to_string())
+}

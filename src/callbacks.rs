@@ -37,9 +37,11 @@ pub(crate) struct CallbackStats {
     pub(crate) errors: AtomicU64,
 }
 
-/// One queued delivery; `ack` is told once it has run.
+/// One queued delivery; `ack` is told once it has run. A barrier (`run`
+/// false) only acknowledges, once every delivery queued before it ran.
 struct Delivery {
     ack: Option<SyncSender<()>>,
+    run: bool,
 }
 
 /// The sending side, held by the client's shared state so every install
@@ -78,7 +80,20 @@ impl Callbacks {
     /// returns once it has run, unless called from an SDK thread (a
     /// callback waiting on its own queue would never return).
     pub(crate) fn deliver(&self, wait: bool) {
+        self.enqueue(wait, true);
+    }
+
+    /// Waits until every delivery queued so far has run (Go's `Refresh`
+    /// returns after its deliveries). Returns at once on an SDK thread.
+    pub(crate) fn barrier(&self) {
+        self.enqueue(true, false);
+    }
+
+    fn enqueue(&self, wait: bool, run: bool) {
         let wait = wait && !on_sdk_thread();
+        if !run && !wait {
+            return;
+        }
         let (ack, done) = if wait {
             let (tx, rx) = sync_channel(1);
             (Some(tx), Some(rx))
@@ -86,7 +101,7 @@ impl Callbacks {
             (None, None)
         };
         let sent = match lock(&self.tx).as_ref() {
-            Some(tx) => tx.send(Delivery { ack }).is_ok(),
+            Some(tx) => tx.send(Delivery { ack, run }).is_ok(),
             None => false,
         };
         if let (true, Some(done)) = (sent, done) {
@@ -105,6 +120,12 @@ impl Callbacks {
 fn run(f: &ConfigUpdateFn, rx: &Receiver<Delivery>, stats: &CallbackStats) {
     // Ends when every sender is gone, after the queue drains.
     while let Ok(delivery) = rx.recv() {
+        if !delivery.run {
+            if let Some(ack) = delivery.ack {
+                let _ = ack.send(());
+            }
+            continue;
+        }
         if catch_unwind(AssertUnwindSafe(|| f())).is_err() {
             stats.errors.fetch_add(1, Ordering::Relaxed);
             log::error!(

@@ -23,18 +23,18 @@ pub(crate) const DROP_WARN_INTERVAL: Duration = Duration::from_secs(600);
 /// capture (the SDK logs from its own thread, out of reach of a
 /// thread-local capture).
 /// A test's log capture: each line's level and message.
-#[cfg(feature = "test-hooks")]
+#[cfg(any(test, feature = "test-hooks"))]
 pub(crate) type LogSink = Arc<std::sync::Mutex<Vec<(Level, String)>>>;
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Logger {
-    #[cfg(feature = "test-hooks")]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) capture: Option<LogSink>,
 }
 
 impl Logger {
     pub(crate) fn log(&self, level: Level, msg: String) {
-        #[cfg(feature = "test-hooks")]
+        #[cfg(any(test, feature = "test-hooks"))]
         if let Some(c) = &self.capture {
             crate::sync::lock(c).push((level, msg));
             return;

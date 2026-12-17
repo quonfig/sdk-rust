@@ -136,6 +136,40 @@ impl TelemetryHooks {
     }
 }
 
+/// Delivery test seams for [`crate::ClientBuilder::delivery_test_hooks`].
+#[derive(Default)]
+pub struct DeliveryHooks(pub(crate) crate::client::DeliveryTestHooks);
+
+impl std::fmt::Debug for DeliveryHooks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeliveryHooks").finish_non_exhaustive()
+    }
+}
+
+impl DeliveryHooks {
+    /// Captures delivery and init log lines into `sink` instead of the
+    /// `log` facade.
+    pub fn capture_logs(mut self, sink: Arc<Mutex<Vec<(log::Level, String)>>>) -> Self {
+        self.0.log = Some(sink);
+        self
+    }
+
+    /// Go's `shrinkInitCadence`: backoff 20ms doubling to 50ms, progress
+    /// lines every 100ms.
+    pub fn fast_init_cadence(mut self) -> Self {
+        let ms = Duration::from_millis;
+        self.0.cadence = Some(crate::delivery::init::Cadence {
+            backoff_base: ms(20),
+            backoff_max: ms(50),
+            progress: ms(100),
+            wait_progress: ms(100),
+            background: ms(100),
+            ..crate::delivery::init::Cadence::default()
+        });
+        self
+    }
+}
+
 impl Diagnostics {
     #[allow(dead_code)] // called by Client::diagnostics from milestone 2
     pub(crate) fn new(rt: &crate::runtime::SdkRuntime) -> Self {
@@ -296,7 +330,7 @@ impl Diagnostics {
     }
 }
 
-pub use crate::test_stub::{StubRequest, StubStep, TelemetryStub};
+pub use crate::test_stub::{HttpStub, StubReply, StubRequest, StubStep, TelemetryStub};
 
 /// How many SDK-owned threads (`quonfig-sdk`, `quonfig-callbacks`) are
 /// running in this process.

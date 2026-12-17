@@ -8,6 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
+mod delivery_cases;
 pub mod eval_cases;
 pub mod golden;
 pub mod openfeature;

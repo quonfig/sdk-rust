@@ -16,17 +16,21 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use arc_swap::ArcSwapOption;
 
 use crate::callbacks::{Callbacks, ConfigUpdateFn};
 use crate::config::{ConfigEnvelope, effective_send_to_client_sdk};
 use crate::context::Contexts;
+use crate::delivery::Transport;
+use crate::delivery::cycle::fetch_cycle;
 use crate::env::BootstrapEnv;
-use crate::error::BuildError;
+use crate::error::{BuildError, FetchError, WaitError};
 use crate::eval::Compiled;
+use crate::options::{OnInitFailure, ResolvedFrom};
 use crate::qf1::Reader;
+use crate::ready::{ReadyLatch, Wake};
 use crate::resolve::{EnvLookup, process_env_lookup};
 use crate::runtime::{RuntimeOptions, SdkRuntime, on_sdk_thread};
 use crate::sync::lock;
@@ -66,12 +70,29 @@ impl Snapshot {
     }
 }
 
-/// Install bookkeeping (Go's `heldGeneration` and `configInstalls`). The
-/// generation guard of milestone 8 decides installs under this lock.
+/// Install bookkeeping (Go `heldGeneration`, `configInstalls`,
+/// `resolvedFromIndex`, `heldVersion` and `lastRefresh`). The generation
+/// guard decides installs under this lock (Go `refreshMu`).
 #[derive(Debug, Default)]
 struct InstallState {
     held_generation: i64,
     installs: u64,
+    /// The leg that produced the held config; `None` before the first HTTP
+    /// install and for datadir installs.
+    resolved_from: Option<usize>,
+    held_version: String,
+    last_refresh: Option<SystemTime>,
+}
+
+/// What the generation guard did with an incoming envelope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InstallOutcome {
+    Installed,
+    /// Dropped. `strictly_older`: a positive generation below the held one,
+    /// the only drop counted as `guardRejected` (qfg-rr5b).
+    NotInstalled {
+        strictly_older: bool,
+    },
 }
 
 /// State shared by every handle to one client and by its install paths.
@@ -86,6 +107,8 @@ pub(crate) struct Shared {
     /// Whether getters may answer from the snapshot (Go `transport == nil
     /// || initialized`). A datadir client is ready from `build()`.
     pub(crate) ready: AtomicBool,
+    /// The same readiness, for waiters, plus close and the init decision.
+    pub(crate) ready_latch: ReadyLatch,
     /// The oldest context tier: the dev context with the global context
     /// merged over it. Empty when neither is set.
     pub(crate) base_context: Contexts,
@@ -110,6 +133,7 @@ impl Shared {
             secrets: Reader::new(Arc::clone(&env_lookup)),
             env_lookup,
             ready: AtomicBool::new(false),
+            ready_latch: ReadyLatch::default(),
             base_context: Contexts::new(),
             logger_key: None,
             read_failure_warned: Mutex::new(HashSet::new()),
@@ -119,20 +143,78 @@ impl Shared {
         }
     }
 
-    /// Go `installEnvelope`. The snapshot is built before taking the lock.
-    /// The caller delivers `on_config_update` afterwards, with no lock held
-    /// ([`Self::deliver_config_updates`]).
+    /// Go `installEnvelope` with no guard, for datadir installs (a local
+    /// source of truth at generation 0). The snapshot is built before
+    /// taking the lock. The caller delivers `on_config_update` afterwards,
+    /// with no lock held ([`Self::deliver_config_updates`]).
     pub(crate) fn install(&self, envelope: ConfigEnvelope) {
         let snapshot = Arc::new(Snapshot::from_envelope(envelope));
         let mut state = lock(&self.install);
+        self.install_locked(&mut state, snapshot, None);
+    }
+
+    /// The network install paths (Go `shouldInstall` + `installEnvelope`):
+    /// the guard decision and the swap happen together under the install
+    /// lock. `source` is the HTTP leg, `None` for SSE.
+    pub(crate) fn install_guarded(
+        &self,
+        envelope: ConfigEnvelope,
+        source: Option<usize>,
+    ) -> InstallOutcome {
+        let snapshot = Arc::new(Snapshot::from_envelope(envelope));
+        let mut state = lock(&self.install);
+        let incoming = snapshot.generation;
+        let install = if state.installs == 0 {
+            true
+        } else if incoming <= 0 {
+            // qfg-9dxb.9: an unversioned payload installs only while no
+            // real generation is held.
+            state.held_generation == 0
+        } else {
+            incoming > state.held_generation
+        };
+        if install {
+            self.install_locked(&mut state, snapshot, source);
+            InstallOutcome::Installed
+        } else {
+            InstallOutcome::NotInstalled {
+                strictly_older: incoming > 0 && incoming < state.held_generation,
+            }
+        }
+    }
+
+    fn install_locked(
+        &self,
+        state: &mut InstallState,
+        snapshot: Arc<Snapshot>,
+        source: Option<usize>,
+    ) {
         // An unversioned install (generation <= 0) carries no ordering
         // information, so it never lowers a held generation (qfg-9dxb.3).
         if snapshot.generation > 0 {
             state.held_generation = snapshot.generation;
         }
         state.installs += 1;
+        if source.is_some() {
+            state.resolved_from = source;
+        }
+        state.held_version = snapshot.version.to_string();
+        state.last_refresh = Some(SystemTime::now());
         self.snapshot.store(Some(snapshot));
         self.ready.store(true, Ordering::Release);
+        self.ready_latch.set_ready();
+    }
+
+    /// Stamps a successful fetch that installed nothing: a 304 or a 200 the
+    /// guard dropped (Go `recordSuccessfulRefresh`).
+    pub(crate) fn record_successful_refresh(&self) {
+        lock(&self.install).last_refresh = Some(SystemTime::now());
+    }
+
+    /// The leg and version of the held config, for the init recovered line.
+    pub(crate) fn resolved_and_version(&self) -> (Option<usize>, String) {
+        let s = lock(&self.install);
+        (s.resolved_from, s.held_version.clone())
     }
 
     /// Queues `on_config_update` for one install. With `wait`, returns once
@@ -183,13 +265,16 @@ pub(crate) struct Handle {
     pub(crate) shared: Arc<Shared>,
     callback_thread: Mutex<Option<JoinHandle<()>>>,
     closed: AtomicBool,
-    telemetry: Option<TelemetryTask>,
+    tasks: Option<Tasks>,
 }
 
-/// The telemetry task and the SDK runtime it runs on.
-pub(crate) struct TelemetryTask {
-    commands: tokio::sync::mpsc::UnboundedSender<Command>,
+/// The SDK runtime and what runs on it: the telemetry task and, in
+/// delivery mode, the transport.
+pub(crate) struct Tasks {
     runtime: Mutex<Option<SdkRuntime>>,
+    rt: tokio::runtime::Handle,
+    telemetry: Option<tokio::sync::mpsc::UnboundedSender<Command>>,
+    transport: Option<Arc<Transport>>,
     /// The answer to a close() asked for from an SDK thread, which could
     /// not wait for it. A later close() from the application waits here
     /// before it stops the runtime, so the final send is not cancelled.
@@ -203,54 +288,68 @@ pub(crate) struct TelemetryTask {
 /// clock; this only guards against a stalled runtime.
 const TELEMETRY_REPLY_BOUND: Duration = Duration::from_secs(10);
 
-impl TelemetryTask {
-    /// Starts the runtime and the telemetry task. The tick schedule starts
-    /// before this returns.
-    fn start(
+impl Tasks {
+    /// Starts the SDK runtime.
+    fn start(runtime: RuntimeOptions) -> Result<Self, String> {
+        let rt = SdkRuntime::start(runtime).map_err(|e| e.to_string())?;
+        Ok(Self {
+            rt: rt.handle().clone(),
+            #[cfg(feature = "test-hooks")]
+            diagnostics: crate::test_hooks::Diagnostics::new(&rt),
+            runtime: Mutex::new(Some(rt)),
+            telemetry: None,
+            transport: None,
+            pending_close: Mutex::new(None),
+        })
+    }
+
+    /// Starts the telemetry task. The tick schedule starts before this
+    /// returns.
+    fn start_telemetry(
+        &mut self,
         opts: TelemetryOptions,
         recorder: Arc<Recorder>,
         rx: std::sync::mpsc::Receiver<crate::telemetry::Item>,
-        runtime: RuntimeOptions,
-    ) -> Result<Self, String> {
+    ) -> Result<(), String> {
         #[cfg(feature = "test-hooks")]
         if opts.fail_http_client {
             return Err("No CA certificates were loaded from the system".into());
         }
         let http = crate::http::telemetry_client(opts.connect_timeout)?;
-        let rt = SdkRuntime::start(runtime).map_err(|e| e.to_string())?;
         let (commands, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         #[cfg(feature = "test-hooks")]
-        let diagnostics = crate::test_hooks::Diagnostics::new(&rt)
-            .with_telemetry(commands.clone(), Arc::clone(&recorder));
+        {
+            self.diagnostics = self
+                .diagnostics
+                .clone()
+                .with_telemetry(commands.clone(), Arc::clone(&recorder));
+        }
         let worker = Worker::new(recorder, rx, opts, http);
-        rt.handle().spawn(worker.run(cmd_rx, started_tx));
+        self.rt.spawn(worker.run(cmd_rx, started_tx));
         started_rx
             .recv()
             .map_err(|_| "the telemetry task did not start".to_owned())?;
-        Ok(Self {
-            commands,
-            #[cfg(feature = "test-hooks")]
-            diagnostics,
-            runtime: Mutex::new(Some(rt)),
-            pending_close: Mutex::new(None),
-        })
+        self.telemetry = Some(commands);
+        Ok(())
     }
 
-    /// The final send, then the runtime stops (P8). Blocking unless called
-    /// on an SDK thread, which only asks for the final send.
+    /// The final telemetry send, then the runtime stops (P8). Blocking
+    /// unless called on an SDK thread, which only asks for the final send.
     fn close(&self) {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let sent = self.commands.send(Command::Close(Reply::Sync(tx))).is_ok();
+        let reply = self.telemetry.as_ref().and_then(|c| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            c.send(Command::Close(Reply::Sync(tx))).ok().map(|()| rx)
+        });
         if on_sdk_thread() {
             // The runtime stops at a later close() or when the last handle
             // drops; keep the answer for that close() to wait on.
-            if sent {
+            if let Some(rx) = reply {
                 *lock(&self.pending_close) = Some(rx);
             }
             return;
         }
-        if sent {
+        if let Some(rx) = reply {
             let _ = rx.recv_timeout(TELEMETRY_REPLY_BOUND);
         }
         let rt = lock(&self.runtime).take();
@@ -268,26 +367,37 @@ impl TelemetryTask {
     }
 
     async fn close_async(&self) {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        if self.commands.send(Command::Close(Reply::Async(tx))).is_ok() {
-            let _ = rx.await;
+        if let Some(c) = &self.telemetry {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            if c.send(Command::Close(Reply::Async(tx))).is_ok() {
+                let _ = rx.await;
+            }
         }
+        self.detach();
+    }
+
+    /// Signals the runtime to stop without waiting for it.
+    fn detach(&self) {
         if let Some(mut rt) = lock(&self.runtime).take() {
             rt.detach();
         }
     }
 
     fn flush(&self) {
-        let (tx, rx) = std::sync::mpsc::channel();
-        if self.commands.send(Command::Flush(Reply::Sync(tx))).is_ok() && !on_sdk_thread() {
-            let _ = rx.recv_timeout(TELEMETRY_REPLY_BOUND);
+        if let Some(c) = &self.telemetry {
+            let (tx, rx) = std::sync::mpsc::channel();
+            if c.send(Command::Flush(Reply::Sync(tx))).is_ok() && !on_sdk_thread() {
+                let _ = rx.recv_timeout(TELEMETRY_REPLY_BOUND);
+            }
         }
     }
 
     async fn flush_async(&self) {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        if self.commands.send(Command::Flush(Reply::Async(tx))).is_ok() {
-            let _ = rx.await;
+        if let Some(c) = &self.telemetry {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            if c.send(Command::Flush(Reply::Async(tx))).is_ok() {
+                let _ = rx.await;
+            }
         }
     }
 }
@@ -300,11 +410,12 @@ impl Handle {
     fn close(&self) {
         let first = !self.closed.swap(true, Ordering::AcqRel);
         if first {
+            self.shared.ready_latch.close();
             if let Some(cb) = &self.shared.callbacks {
                 cb.stop();
             }
         }
-        if let Some(t) = &self.telemetry {
+        if let Some(t) = &self.tasks {
             if first {
                 t.close();
             } else if !on_sdk_thread() {
@@ -327,16 +438,15 @@ impl Handle {
 
 impl Drop for Handle {
     fn drop(&mut self) {
+        self.shared.ready_latch.close();
         // Signal only: the callback thread exits once its queue drains.
         if let Some(cb) = &self.shared.callbacks {
             cb.stop();
         }
         // Signal only: dropping the runtime cancels the telemetry task
-        // without a final send (call close() for that).
-        if let Some(t) = &self.telemetry {
-            if let Some(mut rt) = lock(&t.runtime).take() {
-                rt.detach();
-            }
+        // (without a final send; call close() for that) and delivery.
+        if let Some(t) = &self.tasks {
+            t.detach();
         }
     }
 }
@@ -400,10 +510,127 @@ impl Client {
         }
     }
 
-    /// Whether the client holds config. A datadir client is ready once
-    /// `build()` returns.
+    /// Whether the client holds config: true once any config has been
+    /// installed. A datadir client is ready once `build()` returns; under
+    /// [`OnInitFailure::Continue`](crate::OnInitFailure::Continue) it is
+    /// false until the background retry heals. Wire readiness probes to it.
     pub fn is_ready(&self) -> bool {
         self.shared().ready.load(Ordering::Acquire)
+    }
+
+    /// Blocks until the client holds config (see [`is_ready`](Self::is_ready)),
+    /// `timeout` runs out, or the client is closed. `None` waits without a
+    /// bound. Inside `on_config_update` it never blocks: `Ok` when ready,
+    /// else `Err(WaitError::Timeout)` at once.
+    ///
+    /// # Errors
+    ///
+    /// [`WaitError::Timeout`] when the timeout ran out first,
+    /// [`WaitError::Closed`] when the client was closed without config.
+    pub fn wait_for_ready(&self, timeout: Option<Duration>) -> Result<(), WaitError> {
+        let latch = &self.shared().ready_latch;
+        if latch.is_ready() {
+            return Ok(());
+        }
+        if on_sdk_thread() {
+            return Err(if latch.is_closed() {
+                WaitError::Closed
+            } else {
+                WaitError::Timeout
+            });
+        }
+        match latch.wait_ready(timeout) {
+            Wake::Ready => Ok(()),
+            Wake::TimedOut => Err(WaitError::Timeout),
+            _ => Err(WaitError::Closed),
+        }
+    }
+
+    /// [`wait_for_ready`](Self::wait_for_ready) without blocking the
+    /// caller's thread. The timeout runs on the SDK thread, so this works
+    /// on any executor.
+    ///
+    /// # Errors
+    ///
+    /// As [`wait_for_ready`](Self::wait_for_ready).
+    pub async fn wait_for_ready_async(&self, timeout: Option<Duration>) -> Result<(), WaitError> {
+        let latch = &self.shared().ready_latch;
+        if latch.is_ready() {
+            return Ok(());
+        }
+        let Some(t) = &self.handle.tasks else {
+            return Err(WaitError::Closed);
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let shared = Arc::clone(&self.handle.shared);
+        t.rt.spawn(async move {
+            let wait = shared.ready_latch.wait_ready_async();
+            let w = match timeout {
+                Some(d) => tokio::time::timeout(d, wait)
+                    .await
+                    .unwrap_or(Wake::TimedOut),
+                None => wait.await,
+            };
+            let _ = tx.send(w);
+        });
+        match rx.await {
+            Ok(Wake::Ready) => Ok(()),
+            Ok(Wake::TimedOut) => Err(WaitError::Timeout),
+            // The runtime stopped: the client was closed.
+            _ => Err(WaitError::Closed),
+        }
+    }
+
+    /// Fetches config now, from the primary and (when it is slow or fails)
+    /// the secondary, and installs anything newer than what the client
+    /// holds. Returns once the fetch and any `on_config_update` delivery it
+    /// caused have finished (inside `on_config_update`, without waiting for
+    /// the delivery). A no-op for a datadir client.
+    ///
+    /// # Errors
+    ///
+    /// [`FetchError`] when every delivery leg failed, or the client is
+    /// closed.
+    pub fn refresh(&self) -> Result<(), FetchError> {
+        let Some((t, transport)) = self
+            .handle
+            .tasks
+            .as_ref()
+            .and_then(|t| t.transport.clone().map(|tr| (t, tr)))
+        else {
+            return Ok(());
+        };
+        let shared = Arc::clone(&self.handle.shared);
+        let (tx, rx) = std::sync::mpsc::channel();
+        t.rt.spawn(async move {
+            let (out, res) = fetch_cycle(&shared, &transport, None).await;
+            let _ = tx.send((out.installs, res));
+        });
+        // A stopped runtime drops the task, and with it the sender.
+        let (installs, res) = rx.recv().map_err(|_| FetchError::closed())?;
+        if installs > 0 {
+            if let Some(cb) = &self.shared().callbacks {
+                cb.barrier();
+            }
+        }
+        res
+    }
+
+    /// When the client last confirmed its config source was reachable and
+    /// its config current: any install, a 304, or a 200 the ordering guard
+    /// dropped. Errors never advance it. `None` before the first one. Not a
+    /// liveness probe of the client itself (Go `LastSuccessfulRefresh`).
+    pub fn last_successful_refresh(&self) -> Option<SystemTime> {
+        lock(&self.shared().install).last_refresh
+    }
+
+    /// Which delivery leg served the config the client holds; `None`
+    /// before the first HTTP install and for a datadir client (Go
+    /// `ResolvedFrom`).
+    pub fn resolved_from(&self) -> Option<ResolvedFrom> {
+        lock(&self.shared().install)
+            .resolved_from
+            .map(ResolvedFrom::from_index)
     }
 
     /// Shuts the client down: stops its background threads after any
@@ -426,10 +653,11 @@ impl Client {
         let h = &self.handle;
         let first = !h.closed.swap(true, Ordering::AcqRel);
         if first {
+            h.shared.ready_latch.close();
             if let Some(cb) = &h.shared.callbacks {
                 cb.stop();
             }
-            if let Some(t) = &h.telemetry {
+            if let Some(t) = &h.tasks {
                 t.close_async().await;
             }
         }
@@ -442,7 +670,7 @@ impl Client {
     /// for the send. The send follows the usual retry rules, so a failed
     /// batch is kept and sent again later.
     pub fn flush(&self) {
-        if let Some(t) = &self.handle.telemetry {
+        if let Some(t) = &self.handle.tasks {
             t.flush();
         }
     }
@@ -450,20 +678,17 @@ impl Client {
     /// [`flush`](Self::flush) without blocking the caller's thread. Works
     /// on any executor.
     pub async fn flush_async(&self) {
-        if let Some(t) = &self.handle.telemetry {
+        if let Some(t) = &self.handle.tasks {
             t.flush_async().await;
         }
     }
 
-    /// Test-only view of the client's SDK runtime and telemetry, when
-    /// telemetry is on.
+    /// Test-only view of the client's SDK runtime and telemetry, when it
+    /// has a runtime (delivery mode, or telemetry on).
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     pub fn diagnostics(&self) -> Option<crate::test_hooks::Diagnostics> {
-        self.handle
-            .telemetry
-            .as_ref()
-            .map(|t| t.diagnostics.clone())
+        self.handle.tasks.as_ref().map(|t| t.diagnostics.clone())
     }
 
     /// How many times a config set has been installed over the client's
@@ -502,7 +727,7 @@ impl Client {
                 shared: Arc::new(shared),
                 callback_thread: Mutex::new(None),
                 closed: AtomicBool::new(false),
-                telemetry: None,
+                tasks: None,
             }),
         }
     }
@@ -530,6 +755,24 @@ pub struct ClientBuilder {
     on_config_update: Option<ConfigUpdateFn>,
     bootstrap_env: BootstrapEnv,
     telemetry: TelemetrySettings,
+    api_urls: Option<Vec<String>>,
+    init_timeout: Option<Duration>,
+    on_init_failure: OnInitFailure,
+    hedge_delay: Option<Duration>,
+    hedge_abort: Option<Duration>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) delivery_hooks: DeliveryTestHooks,
+}
+
+/// The default `init_timeout`.
+const DEFAULT_INIT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Test seams for delivery (plan section 5.1); not covered by semver.
+#[cfg(any(test, feature = "test-hooks"))]
+#[derive(Default)]
+pub(crate) struct DeliveryTestHooks {
+    pub(crate) log: Option<crate::telemetry::transport::LogSink>,
+    pub(crate) cadence: Option<crate::delivery::init::Cadence>,
 }
 
 /// The telemetry setters' values; `None` means the default.
@@ -879,16 +1122,111 @@ impl ClientBuilder {
         self
     }
 
+    /// The delivery service's base URLs, primary first then secondary.
+    /// Defaults to `https://primary.<domain>` and
+    /// `https://secondary.<domain>`, with the domain from `QUONFIG_DOMAIN`,
+    /// else `quonfig.com`. Only the first two are used; one URL turns
+    /// failover off (logged as a WARN). An empty list or URL is rejected by
+    /// [`build`](Self::build).
+    pub fn api_urls(mut self, urls: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.api_urls = Some(urls.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// How long delivery-mode [`build`](Self::build) tries to fetch the
+    /// first config before [`on_init_failure`](Self::on_init_failure)
+    /// decides. Default 10 seconds. `Duration::ZERO` makes exactly one
+    /// attempt and then decides.
+    pub fn init_timeout(mut self, timeout: Duration) -> Self {
+        self.init_timeout = Some(timeout);
+        self
+    }
+
+    /// What delivery-mode [`build`](Self::build) does without a config at
+    /// the init timeout. Default [`OnInitFailure::Fail`].
+    pub fn on_init_failure(mut self, policy: OnInitFailure) -> Self {
+        self.on_init_failure = policy;
+        self
+    }
+
+    /// How long a config fetch waits for the primary before also asking
+    /// the secondary (without cancelling the primary). Default 2 seconds;
+    /// zero means the default.
+    pub fn config_fetch_hedge_delay(mut self, delay: Duration) -> Self {
+        self.hedge_delay = Some(delay);
+        self
+    }
+
+    /// The hard deadline of each config-fetch leg. Default 6 seconds; zero
+    /// means the default. Keep it below the init timeout, or a slow but
+    /// newer primary cannot replace a stale secondary during init (logged
+    /// as a WARN).
+    pub fn config_fetch_hedge_abort(mut self, abort: Duration) -> Self {
+        self.hedge_abort = Some(abort);
+        self
+    }
+
+    /// Delivery test seams. Not covered by semver.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn delivery_test_hooks(mut self, hooks: crate::test_hooks::DeliveryHooks) -> Self {
+        self.delivery_hooks = hooks.0;
+        self
+    }
+
     /// Builds the client.
     ///
     /// With a datadir, loads and installs the workspace before returning.
+    /// Otherwise fetches config from the delivery service, retrying until
+    /// it has one or [`init_timeout`](Self::init_timeout) runs out, and
+    /// returns as soon as the first config is installed (before that
+    /// install's `on_config_update` runs).
     ///
     /// # Errors
     ///
     /// [`BuildError::Config`] for invalid settings, or for neither an SDK key
     /// nor a datadir; [`BuildError::Datadir`] when the workspace does not
-    /// load.
+    /// load; [`BuildError::Init`] when delivery init failed under
+    /// [`OnInitFailure::Fail`].
     pub fn build(self) -> Result<Client, BuildError> {
+        match self.start()? {
+            Started::Ready(c) => Ok(c),
+            Started::Init(p) => {
+                let wake = p.client.shared().ready_latch.wait_build();
+                p.finish(wake)
+            }
+        }
+    }
+
+    /// [`build`](Self::build) without blocking the caller's thread while
+    /// delivery init runs: the wait runs on the SDK thread, so this works
+    /// on any executor. Dropping the future before it completes shuts the
+    /// half-built client down. A datadir load still runs inline.
+    ///
+    /// # Errors
+    ///
+    /// As [`build`](Self::build).
+    pub async fn build_async(self) -> Result<Client, BuildError> {
+        match self.start()? {
+            Started::Ready(c) => Ok(c),
+            Started::Init(p) => {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let shared = Arc::clone(&p.client.handle.shared);
+                if let Some(t) = &p.client.handle.tasks {
+                    t.rt.spawn(async move {
+                        let _ = tx.send(shared.ready_latch.wait_build_async().await);
+                    });
+                }
+                let wake = rx.await.unwrap_or(Wake::Closed);
+                p.finish_async(wake).await
+            }
+        }
+    }
+
+    /// Validates, then builds a datadir client or starts delivery init.
+    /// The SDK threads exist before this returns, so a dropped
+    /// `build_async` future shuts them down through the client's handle.
+    fn start(self) -> Result<Started, BuildError> {
         // Per-option validation, before any I/O (sdk-go options.go).
         if self.sdk_key.as_deref() == Some("") {
             return Err(BuildError::Config("SDK key must not be empty".into()));
@@ -905,6 +1243,13 @@ impl ClientBuilder {
         }
         if self.logger_key.as_deref() == Some("") {
             return Err(BuildError::Config("logger_key must not be empty".into()));
+        }
+        if let Some(urls) = &self.api_urls {
+            if urls.is_empty() || urls.iter().any(String::is_empty) {
+                return Err(BuildError::Config(
+                    "api_urls must hold at least one URL and no empty ones".into(),
+                ));
+            }
         }
 
         // Env overrides fill only what the caller did not set, and an empty
@@ -924,14 +1269,22 @@ impl ClientBuilder {
                     .into(),
             ));
         }
-        let Some(datadir) = self.datadir else {
-            // TODO(milestone 8): delivery mode (hedged fetch, init policy).
-            return Err(BuildError::Config(
-                "delivery mode (an SDK key without a datadir) is not implemented yet".into(),
-            ));
-        };
 
         let domain = from_env("QUONFIG_DOMAIN");
+        let explicit_urls = self.api_urls.is_some();
+        let api_urls = self.api_urls.unwrap_or_else(|| {
+            crate::dev_context::api_urls_for_domain(domain.as_deref().unwrap_or("quonfig.com"))
+        });
+        #[allow(unused_mut)]
+        let mut delivery_log = crate::telemetry::transport::Logger::default();
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            delivery_log.capture.clone_from(&self.delivery_hooks.log);
+        }
+        if let Some(w) = self.on_init_failure.deprecation_warning() {
+            delivery_log.log(log::Level::Warn, w);
+        }
+
         let telemetry = match &sdk_key {
             Some(key) => {
                 let (opts, rt) = self.telemetry.resolve(key, domain.clone())?;
@@ -942,13 +1295,16 @@ impl ClientBuilder {
                 None
             }
         };
+        let rt_opts = telemetry
+            .as_ref()
+            .map(|(_, rt)| rt.clone())
+            .unwrap_or_default();
 
         let mut shared = Shared::new(self.env_lookup.unwrap_or_else(process_env_lookup));
         shared.logger_key = self.logger_key;
         // The oldest tiers: dev context, then the global context over it.
         let dev = if crate::dev_context::enabled(self.quonfig_user_context, env) {
-            let domain = domain.unwrap_or_else(|| "quonfig.com".to_owned());
-            crate::dev_context::load(&crate::dev_context::api_urls_for_domain(&domain), env)
+            crate::dev_context::load(&api_urls, env)
         } else {
             None
         };
@@ -958,34 +1314,104 @@ impl ClientBuilder {
             (None, None) => Contexts::new(),
         };
 
-        let load = load_workspace_envelope(&datadir, environment.as_deref())
-            .map_err(|e| BuildError::Datadir(e.to_string()))?;
-        if !load.skipped.is_empty() {
-            log::warn!(
-                target: "quonfig",
-                "quonfig: datadir load skipped unreadable config files datadir={:?} err={:?}",
-                datadir.display().to_string(),
-                load.skipped.join("; ")
-            );
+        let mut datadir_load = None;
+        if let Some(datadir) = &self.datadir {
+            let load = load_workspace_envelope(datadir, environment.as_deref())
+                .map_err(|e| BuildError::Datadir(e.to_string()))?;
+            if !load.skipped.is_empty() {
+                log::warn!(
+                    target: "quonfig",
+                    "quonfig: datadir load skipped unreadable config files datadir={:?} err={:?}",
+                    datadir.display().to_string(),
+                    load.skipped.join("; ")
+                );
+            }
+            datadir_load = Some(load.envelope);
         }
+        let delivery = datadir_load.is_none();
 
-        let mut task = None;
-        if let Some((opts, rt)) = telemetry {
+        let mut tasks = None;
+        if telemetry.is_some() || delivery {
+            tasks = Some(Tasks::start(rt_opts).map_err(|e| {
+                BuildError::Config(format!("could not start the SDK runtime: {e}"))
+            })?);
+        }
+        if let (Some((opts, _)), Some(t)) = (telemetry, tasks.as_mut()) {
             let (recorder, rx) = Recorder::new(&opts);
             let recorder = Arc::new(recorder);
             // Telemetry never fails the client (Go): a host without CA
             // roots, say, loses telemetry, not flag evaluation.
-            match TelemetryTask::start(opts, Arc::clone(&recorder), rx, rt) {
-                Ok(t) => {
-                    shared.telemetry = Some(recorder);
-                    task = Some(t);
+            match t.start_telemetry(opts, Arc::clone(&recorder), rx) {
+                Ok(()) => shared.telemetry = Some(recorder),
+                Err(e) => {
+                    log::warn!(
+                        target: "quonfig",
+                        "quonfig: telemetry disabled: could not start it ({e}). Flag evaluation is unaffected."
+                    );
+                    // A datadir client needs the runtime only for telemetry.
+                    if !delivery {
+                        tasks = None;
+                    }
                 }
-                Err(e) => log::warn!(
-                    target: "quonfig",
-                    "quonfig: telemetry disabled: could not start it ({e}). Flag evaluation is unaffected."
-                ),
             }
         }
+
+        let mut init = None;
+        if let (true, Some(t), Some(key)) = (delivery, tasks.as_mut(), sdk_key.as_deref()) {
+            // In delivery mode the SDK key picks the environment.
+            if let Some(e) = &environment {
+                delivery_log.log(log::Level::Warn, format!(
+                    "quonfig: environment {e:?} was set but the client is in delivery (SDK-key) mode; the active environment is determined by the SDK key, so this setting is ignored (it applies only when loading from a local data dir)"
+                ));
+            }
+            if explicit_urls && api_urls.len() < 2 {
+                delivery_log.log(log::Level::Warn,
+                    "quonfig: explicit apiUrls disables automatic failover to the secondary; pass both primary and secondary URLs to keep it".into());
+            }
+            let delay = self
+                .hedge_delay
+                .filter(|d| !d.is_zero())
+                .unwrap_or(crate::delivery::DEFAULT_HEDGE_DELAY);
+            let abort = self
+                .hedge_abort
+                .filter(|d| !d.is_zero())
+                .unwrap_or(crate::delivery::DEFAULT_HEDGE_ABORT);
+            let timeout = self.init_timeout.unwrap_or(DEFAULT_INIT_TIMEOUT);
+            if !timeout.is_zero() && timeout <= abort {
+                delivery_log.log(log::Level::Warn, format!(
+                    "quonfig: InitTimeout <= config-fetch hedge abort; init-path heal-forward may be clipped init_timeout={} hedge_abort={}",
+                    crate::delivery::init::go_duration(timeout),
+                    crate::delivery::init::go_duration(abort)
+                ));
+            }
+            let http = crate::http::config_client()
+                .map_err(|e| BuildError::Config(format!("could not build the HTTP client: {e}")))?;
+            let transport = Arc::new(Transport::new(
+                http,
+                &api_urls,
+                key,
+                delay,
+                abort,
+                delivery_log.clone(),
+            ));
+            t.transport = Some(Arc::clone(&transport));
+            #[allow(unused_mut)]
+            let mut cadence = crate::delivery::init::Cadence::default();
+            #[cfg(any(test, feature = "test-hooks"))]
+            if let Some(c) = self.delivery_hooks.cadence {
+                cadence = c;
+            }
+            init = Some((
+                transport,
+                crate::delivery::init::InitConfig {
+                    mode: self.on_init_failure.mode(),
+                    timeout,
+                    cadence,
+                    log: delivery_log,
+                },
+            ));
+        }
+
         let mut callback_thread = None;
         if let Some(f) = self.on_config_update {
             let (callbacks, thread) = Callbacks::start(f).map_err(|e| {
@@ -999,13 +1425,68 @@ impl ClientBuilder {
                 shared: Arc::new(shared),
                 callback_thread: Mutex::new(callback_thread),
                 closed: AtomicBool::new(false),
-                telemetry: task,
+                tasks,
             }),
         };
-        // Go: installEnvelope, then deliverConfigUpdates, then return.
-        client.shared().install(load.envelope);
-        client.shared().deliver_config_updates(true);
-        Ok(client)
+        if let Some(envelope) = datadir_load {
+            // Go: installEnvelope, then deliverConfigUpdates, then return.
+            client.shared().install(envelope);
+            client.shared().deliver_config_updates(true);
+            return Ok(Started::Ready(client));
+        }
+        let (transport, cfg) = init.expect("delivery mode has a transport");
+        let shared = Arc::clone(&client.handle.shared);
+        if let Some(t) = &client.handle.tasks {
+            t.rt.spawn(crate::delivery::init::run(shared, transport, cfg));
+        }
+        Ok(Started::Init(PendingInit { client }))
+    }
+}
+
+/// What [`ClientBuilder::start`] produced.
+enum Started {
+    Ready(Client),
+    Init(PendingInit),
+}
+
+/// A delivery client whose init is running. Dropping it (a dropped
+/// `build_async` future) drops the only handle, which stops the SDK
+/// threads.
+struct PendingInit {
+    client: Client,
+}
+
+impl PendingInit {
+    /// The client, or the error plus the half-built client to close.
+    fn decide(self, wake: Wake) -> Result<Client, (Client, BuildError)> {
+        match wake {
+            Wake::Ready | Wake::Decided(Ok(())) => Ok(self.client),
+            Wake::Decided(Err(e)) => Err((self.client, BuildError::Init(e))),
+            Wake::Closed | Wake::TimedOut => Err((
+                self.client,
+                BuildError::Config("the SDK runtime stopped during init".into()),
+            )),
+        }
+    }
+
+    /// `build()`: a failed init closes the client on the caller's thread.
+    fn finish(self, wake: Wake) -> Result<Client, BuildError> {
+        self.decide(wake).map_err(|(client, e)| {
+            client.close();
+            e
+        })
+    }
+
+    /// `build_async()`: the close's final telemetry send runs on the SDK
+    /// thread, so the caller's executor is never parked (plan section 2).
+    async fn finish_async(self, wake: Wake) -> Result<Client, BuildError> {
+        match self.decide(wake) {
+            Ok(c) => Ok(c),
+            Err((client, e)) => {
+                client.close_async().await;
+                Err(e)
+            }
+        }
     }
 }
 

@@ -1,9 +1,11 @@
 //! Quonfig SDK for Rust: feature flags, live config and dynamic log levels.
 //!
 //! This crate is under construction. So far a [`Client`] can load a local
-//! workspace (datadir mode) and evaluate it through the typed getters,
-//! decrypting qf1 secrets on read, and send telemetry when given an SDK
-//! key; delivery comes in a later milestone of the Quonfig
+//! workspace (datadir mode) or fetch config from the delivery service
+//! (hedged primary + secondary fetch, init failure policy, manual
+//! `refresh()`), evaluate it through the typed getters, decrypting qf1
+//! secrets on read, and send telemetry when given an SDK key. Streaming
+//! (SSE) and the fallback poller come in later milestones of the Quonfig
 //! project plan `plans/2026-12-15-sdk-rust.md`.
 
 // Internal building blocks for the client. Some are wired up by later
@@ -14,6 +16,7 @@ mod client;
 #[allow(dead_code)]
 mod config;
 mod context;
+mod delivery;
 mod details;
 mod dev_context;
 #[allow(dead_code)]
@@ -32,7 +35,9 @@ mod goparse;
 mod http;
 #[allow(dead_code)]
 mod jsonde;
+mod options;
 mod qf1;
+mod ready;
 #[allow(dead_code)]
 mod resolve;
 #[allow(dead_code)]
@@ -40,7 +45,8 @@ mod runtime;
 #[allow(dead_code)]
 mod sync;
 mod telemetry;
-#[cfg(feature = "test-hooks")]
+#[cfg(any(test, feature = "test-hooks"))]
+#[cfg_attr(not(feature = "test-hooks"), allow(dead_code))]
 mod test_stub;
 #[allow(dead_code)]
 mod wait;
@@ -53,7 +59,8 @@ pub use context::{ContextValue, Contexts};
 pub use details::{
     ErrorCode, EvalError, EvaluationDetails, LogLevel, ParseLogLevelError, Reason, Value, ValueType,
 };
-pub use error::BuildError;
+pub use error::{BuildError, FetchError, InitError, InitErrorReason, WaitError};
+pub use options::{OnInitFailure, ResolvedFrom};
 pub use qf1::Qf1ErrorClass;
 pub use telemetry::ContextTelemetryMode;
 
