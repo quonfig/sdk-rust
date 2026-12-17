@@ -28,8 +28,14 @@ cd "$(dirname "$0")/.."
 
 out="${1:-}"
 extra="${2:-}"
+# cargo bench runs the runner from conformance/, so the runner only ever
+# gets absolute paths (temp files), copied to the caller's paths at the end.
 tmp="$(mktemp)"
-trap 'rm -f "$tmp"' EXIT
+tmp_extra=""
+if [ -n "$extra" ]; then
+  tmp_extra="$(mktemp)"
+fi
+trap 'rm -f "$tmp" ${tmp_extra:+"$tmp_extra"}' EXIT
 
 # sdk_version: the Cargo.toml version, plus +<short sha> unless HEAD is the
 # v<version> tag and the tree is clean.
@@ -48,12 +54,15 @@ esac
 runtime="$(rustc --version | cut -d' ' -f1-2)"
 
 QUONFIG_BENCH_OUT="$tmp" \
-QUONFIG_BENCH_EXTRA_OUT="$extra" \
+QUONFIG_BENCH_EXTRA_OUT="$tmp_extra" \
 QUONFIG_BENCH_SDK_VERSION="$version" \
 QUONFIG_BENCH_CPU="$cpu" \
 QUONFIG_BENCH_RUNTIME="$runtime" \
   cargo bench --locked -p quonfig-conformance --bench itd >&2
 
+if [ -n "$extra" ]; then
+  cp "$tmp_extra" "$extra"
+fi
 if [ -n "$out" ]; then
   cp "$tmp" "$out"
 else
