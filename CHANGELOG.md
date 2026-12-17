@@ -11,7 +11,8 @@ follows [Semantic Versioning](https://semver.org/).
 - README: install, quickstart, the typed getters and their outcome table, init
   failure, contexts, secrets, telemetry, shutdown (with `WeakClient` in
   `on_config_update`), logging and dynamic log levels, the panic-hook note,
-  datadir mode and diagnostics. Every Rust snippet in it compiles as a doctest.
+  datadir mode and diagnostics (and that this release reads qf1 secrets only).
+  Every Rust snippet in it compiles as a doctest.
 - Crate skeleton: `quonfig` (MSRV 1.85) and the unpublished `quonfig-conformance`
   runner, CI (fmt, clippy, tests on 1.85 and stable, cargo-deny), and the hidden
   `test-hooks` seams (SDK runtime clock control, wait recorder, bootstrap env map).

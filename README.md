@@ -306,6 +306,13 @@ If the keyset variable is missing or does not hold the right key, only that
 read fails. Startup and every other config are unaffected. If a broken secret
 must stop your service, check the error and fail on it.
 
+This release reads `qf1` secrets only. A
+[post-quantum `qf2:`](https://docs.quonfig.com/docs/explanations/features/secret-management#post-quantum-secrets)
+value fails that read with `Qf1ErrorClass::UnsupportedVersion`, and the client
+skips `qf2-priv-` entries in a keyset with one WARN. `qfg` 0.18.0 and newer
+create only qf2 keys, so a Rust service can read secrets only from a keyset
+made by an older `qfg`, and only until that keyset is rotated.
+
 By default, keysets and ENV_VAR-provided config values are read from the
 process environment. To read them from somewhere else, use `env_lookup`:
 
