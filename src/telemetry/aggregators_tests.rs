@@ -250,3 +250,42 @@ fn failover_event_only_when_a_counter_is_set() {
     assert_eq!(w["failover"]["resolvedFromLkg"], 0);
     assert!(f.take().is_none());
 }
+
+/// `take` is atomic with recording (Go `GetAndClear` under a mutex): a
+/// window that carries a count always carries its start stamp.
+#[test]
+fn failover_take_never_ships_a_window_without_a_start() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let f = std::sync::Arc::new(Failover::default());
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let writers: Vec<_> = (0..4)
+        .map(|i| {
+            let (f, stop) = (std::sync::Arc::clone(&f), std::sync::Arc::clone(&stop));
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    match i % 3 {
+                        0 => f.hedge_fired(),
+                        1 => f.guard_rejected(),
+                        _ => f.resolved_from(i % 2),
+                    }
+                }
+            })
+        })
+        .collect();
+    let mut windows = 0;
+    let until = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    while std::time::Instant::now() < until {
+        if let Some(Event::Failover(w)) = f.take() {
+            windows += 1;
+            assert_ne!(w.start, 0, "window {windows} shipped with start=0");
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    for w in writers {
+        w.join().unwrap();
+    }
+    if let Some(Event::Failover(w)) = f.take() {
+        assert_ne!(w.start, 0, "the final window shipped with start=0");
+    }
+    assert!(windows > 0);
+}

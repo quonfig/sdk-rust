@@ -1218,7 +1218,7 @@ impl ClientBuilder {
                     });
                 }
                 let wake = rx.await.unwrap_or(Wake::Closed);
-                p.finish(wake)
+                p.finish_async(wake).await
             }
         }
     }
@@ -1457,18 +1457,34 @@ struct PendingInit {
 }
 
 impl PendingInit {
-    fn finish(self, wake: Wake) -> Result<Client, BuildError> {
+    /// The client, or the error plus the half-built client to close.
+    fn decide(self, wake: Wake) -> Result<Client, (Client, BuildError)> {
         match wake {
             Wake::Ready | Wake::Decided(Ok(())) => Ok(self.client),
-            Wake::Decided(Err(e)) => {
-                self.client.close();
-                Err(BuildError::Init(e))
-            }
-            Wake::Closed | Wake::TimedOut => {
-                self.client.close();
-                Err(BuildError::Config(
-                    "the SDK runtime stopped during init".into(),
-                ))
+            Wake::Decided(Err(e)) => Err((self.client, BuildError::Init(e))),
+            Wake::Closed | Wake::TimedOut => Err((
+                self.client,
+                BuildError::Config("the SDK runtime stopped during init".into()),
+            )),
+        }
+    }
+
+    /// `build()`: a failed init closes the client on the caller's thread.
+    fn finish(self, wake: Wake) -> Result<Client, BuildError> {
+        self.decide(wake).map_err(|(client, e)| {
+            client.close();
+            e
+        })
+    }
+
+    /// `build_async()`: the close's final telemetry send runs on the SDK
+    /// thread, so the caller's executor is never parked (plan section 2).
+    async fn finish_async(self, wake: Wake) -> Result<Client, BuildError> {
+        match self.decide(wake) {
+            Ok(c) => Ok(c),
+            Err((client, e)) => {
+                client.close_async().await;
+                Err(e)
             }
         }
     }

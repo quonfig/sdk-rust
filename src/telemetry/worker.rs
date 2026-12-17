@@ -95,7 +95,9 @@ pub(crate) struct Worker {
     rx: Receiver<Item>,
     opts: Options,
     http: reqwest::Client,
-    endpoint: Arc<str>,
+    /// The endpoint without URL userinfo, which reqwest would turn into a
+    /// second Authorization header; the SDK key is the only credential.
+    post_url: Arc<str>,
     auth: Arc<str>,
     instance_hash: String,
     summaries: Option<EvalSummaries>,
@@ -122,7 +124,7 @@ impl Worker {
         opts: Options,
         http: reqwest::Client,
     ) -> Self {
-        let endpoint: Arc<str> = format!("{}/api/v1/telemetry/", opts.url).into();
+        let endpoint = format!("{}/api/v1/telemetry/", opts.url);
         let auth = format!(
             "Basic {}",
             base64::engine::general_purpose::STANDARD.encode(format!("1:{}", opts.sdk_key))
@@ -141,7 +143,7 @@ impl Worker {
         });
         let queue = Queue::new(
             opts.log.clone(),
-            endpoint.to_string(),
+            endpoint.clone(),
             opts.max_retained_batches,
             opts.max_retained_bytes,
             opts.max_retained_age,
@@ -151,7 +153,7 @@ impl Worker {
             rx,
             http,
             auth: auth.into(),
-            endpoint,
+            post_url: crate::delivery::strip_userinfo(&endpoint).into(),
             instance_hash: super::instance_hash(),
             summaries,
             shapes,
@@ -513,7 +515,7 @@ impl Worker {
     ) -> impl std::future::Future<Output = PostResult> + Send + 'static {
         let req = self
             .http
-            .post(&*self.endpoint)
+            .post(&*self.post_url)
             .header("Content-Type", "application/json")
             .header("X-Quonfig-SDK-Version", crate::SDK_VERSION_HEADER)
             .header("Authorization", &*self.auth)

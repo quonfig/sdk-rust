@@ -47,8 +47,6 @@ impl OnInitFailure {
     /// process per alias.
     #[allow(deprecated)]
     pub(crate) fn deprecation_warning(self) -> Option<String> {
-        static RAISE: AtomicBool = AtomicBool::new(false);
-        static RETURN: AtomicBool = AtomicBool::new(false);
         let (flag, old, new) = match self {
             Self::Raise => (&RAISE, "Raise", "Fail"),
             Self::Return => (&RETURN, "Return", "Continue"),
@@ -61,6 +59,22 @@ impl OnInitFailure {
             "[quonfig] on_init_failure(OnInitFailure::{old}) is deprecated; use OnInitFailure::{new} event=quonfig.init.deprecated_alias"
         ))
     }
+}
+
+/// Once-per-process flags for the deprecated init aliases.
+static RAISE: AtomicBool = AtomicBool::new(false);
+static RETURN: AtomicBool = AtomicBool::new(false);
+
+/// Serializes the tests that count the alias warning.
+#[cfg(test)]
+pub(crate) static DEPRECATION_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Re-arms the alias warnings (Go `deprecatedInitAliasWarn.Delete`). Hold
+/// [`DEPRECATION_TEST_LOCK`] across the reset and the count.
+#[cfg(test)]
+pub(crate) fn reset_deprecation_warnings() {
+    RAISE.store(false, Ordering::Release);
+    RETURN.store(false, Ordering::Release);
 }
 
 /// Which configured delivery leg served the config the client holds (Go
@@ -104,7 +118,8 @@ mod tests {
         assert_eq!(OnInitFailure::Return.mode(), Mode::Continue);
         assert_eq!(OnInitFailure::Wait.mode(), Mode::Wait);
         assert!(OnInitFailure::Fail.deprecation_warning().is_none());
-        // Another test may have taken the one warning already; at most one.
+        let _serial = crate::sync::lock(&super::DEPRECATION_TEST_LOCK);
+        super::reset_deprecation_warnings();
         let n = (0..3)
             .filter_map(|_| OnInitFailure::Return.deprecation_warning())
             .inspect(|w| {
@@ -113,6 +128,6 @@ mod tests {
                 )
             })
             .count();
-        assert!(n <= 1);
+        assert_eq!(n, 1);
     }
 }

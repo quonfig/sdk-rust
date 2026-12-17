@@ -186,9 +186,11 @@ impl Transport {
             timed_out: false,
         };
         let etag = lock(&self.etags)[i].clone();
+        // URL userinfo would make reqwest add a second Authorization
+        // header; the SDK key is the only credential (Go SetBasicAuth).
         let mut req = self
             .http
-            .get(format!("{base}/api/v2/configs"))
+            .get(format!("{}/api/v2/configs", strip_userinfo(base)))
             .header("Authorization", &self.auth)
             .header("X-Quonfig-SDK-Version", crate::SDK_VERSION_HEADER)
             .header("Accept", "application/json");
@@ -369,7 +371,7 @@ pub(crate) fn redact_url(raw: &str) -> String {
 }
 
 /// Removes `user[:pass]@` from the authority without parsing.
-fn strip_userinfo(raw: &str) -> String {
+pub(crate) fn strip_userinfo(raw: &str) -> String {
     let Some(start) = raw.find("://").map(|i| i + 3) else {
         return raw.to_owned();
     };

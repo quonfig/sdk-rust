@@ -784,6 +784,8 @@ fn init_success_is_ready_and_quiet_at_warn() {
 #[test]
 #[allow(deprecated)]
 fn init_failure_deprecated_alias_warns_once() {
+    let _serial = crate::sync::lock(&crate::options::DEPRECATION_TEST_LOCK);
+    crate::options::reset_deprecation_warnings();
     let logs = logs();
     for _ in 0..2 {
         let c = base(&["http://127.0.0.1:1"], &logs)
@@ -793,13 +795,12 @@ fn init_failure_deprecated_alias_warns_once() {
             .expect("Return is an alias of Continue");
         c.close();
     }
-    // Once per process: another test may have logged it already.
     let n = text(&logs)
         .matches(
             "on_init_failure(OnInitFailure::Return) is deprecated; use OnInitFailure::Continue",
         )
         .count();
-    assert!(n <= 1, "{n}");
+    assert_eq!(n, 1, "exactly one warning across two builds");
 }
 
 #[test]
@@ -880,6 +881,44 @@ fn request_carries_auth_and_version() {
     );
     assert_eq!(r.header("Authorization"), Some(want.as_str()));
     assert!(r.header("X-Quonfig-SDK-Version").is_some());
+}
+
+/// URL userinfo never becomes a second Authorization header: the SDK key
+/// is the only credential sent (Go: `SetBasicAuth` wins over userinfo),
+/// on the delivery request and on the telemetry POST.
+#[test]
+fn userinfo_url_sends_only_the_sdk_key() {
+    use base64::Engine as _;
+    let srv = upstream(1, Duration::ZERO);
+    let telemetry = TelemetryStub::start();
+    telemetry.set_default(StubStep::status(200));
+    let mut b = Client::builder()
+        .sdk_key("secret-sdk-key-123")
+        .api_urls([with_userinfo(srv.url(), "u:p")])
+        .telemetry_url(with_userinfo(telemetry.url(), "u:p"))
+        .telemetry_sync_interval(Duration::from_secs(60))
+        .quonfig_user_context(false)
+        .with_bootstrap_env(BootstrapEnv::Map(Arc::new(HashMap::new())));
+    b.delivery_hooks.log = Some(logs());
+    let c = b.build().expect("build");
+    c.close();
+    let want = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode("1:secret-sdk-key-123")
+    );
+    let auths = |r: &StubRequest| -> Vec<String> {
+        r.headers
+            .iter()
+            .filter(|(k, _)| k == "authorization")
+            .map(|(_, v)| v.clone())
+            .collect()
+    };
+    assert_eq!(auths(&srv.requests()[0]), vec![want.clone()], "delivery");
+    assert!(
+        telemetry.post_count() >= 1,
+        "the close sent the failover window"
+    );
+    assert_eq!(auths(&telemetry.requests()[0]), vec![want], "telemetry");
 }
 
 /// `refresh()` waits for the `on_config_update` delivery it caused.
@@ -1085,4 +1124,67 @@ fn redact_url_table() {
     ] {
         assert_eq!(redact_url(input), want, "{input}");
     }
+}
+
+/// A failed `build_async` closes the half-built client without parking
+/// the caller's executor: the final telemetry send (here to a hanging
+/// host) runs on the SDK thread while the caller's other tasks keep
+/// running. On a `current_thread` runtime a blocking close would stall
+/// the ticker below for the whole send.
+#[test]
+fn failed_build_async_does_not_block_the_callers_executor() {
+    let telemetry = TelemetryStub::start();
+    telemetry.set_default(StubStep::hang());
+    // Two failing legs: the cycle fires both, so the failover window has a
+    // hedge to send at close.
+    let primary = HttpStub::start(|_| StubReply::status(503));
+    let secondary = HttpStub::start(|_| StubReply::status(503));
+    let mut b = Client::builder()
+        .sdk_key("secret-sdk-key-123")
+        .api_urls([primary.url(), secondary.url()])
+        .telemetry_url(telemetry.url())
+        .telemetry_sync_interval(Duration::from_secs(60))
+        .quonfig_user_context(false)
+        .with_bootstrap_env(BootstrapEnv::Map(Arc::new(HashMap::new())))
+        .init_timeout(Duration::from_millis(50));
+    b.delivery_hooks.log = Some(logs());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("runtime");
+    let start = Instant::now();
+    let (res, ticks) = rt.block_on(async {
+        let done = std::cell::Cell::new(false);
+        let build = async {
+            let r = b.build_async().await;
+            done.set(true);
+            r
+        };
+        let ticker = async {
+            let mut n = 0u64;
+            while !done.get() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                n += 1;
+            }
+            n
+        };
+        tokio::join!(build, ticker)
+    });
+    let elapsed = start.elapsed();
+    assert!(matches!(res, Err(BuildError::Init(_))), "{res:?}");
+    assert!(
+        telemetry.requests().len() + telemetry.holding() >= 1,
+        "the close made no telemetry send: the check below would be vacuous"
+    );
+    assert!(
+        elapsed >= Duration::from_secs(1),
+        "the hanging send should bound the close: {elapsed:?}"
+    );
+    // A free executor ticks roughly every 10ms; allow a wide margin for
+    // slow runners (a parked one manages about init_timeout / 10ms).
+    let expected = elapsed.as_millis() as u64 / 10;
+    assert!(
+        ticks * 10 >= expected,
+        "the caller's executor was parked: {ticks} ticks in {elapsed:?}"
+    );
 }
