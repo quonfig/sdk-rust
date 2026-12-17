@@ -1,5 +1,6 @@
 //! Delivery tests, ported from sdk-go: `quonfig_hedge_test.go`,
-//! `ordering_guard_test.go`, `guard_rejected_counting_test.go` (HTTP path),
+//! `ordering_guard_test.go`, `guard_rejected_counting_test.go` (HTTP and SSE
+//! paths),
 //! `refresh_liveness_test.go`, `init_conformance_test.go`,
 //! `init_failure_test.go`, and supervisor contract Test 11 from
 //! `envelope_validation_test.go`. Real time against local stub servers;
@@ -55,6 +56,7 @@ fn base(urls: &[&str], logs: &Logs) -> ClientBuilder {
         .api_urls(urls.iter().copied())
         .all_telemetry_disabled()
         .quonfig_user_context(false)
+        .sse(false)
         .with_bootstrap_env(BootstrapEnv::Map(Arc::new(HashMap::new())));
     b.delivery_hooks = DeliveryTestHooks {
         log: Some(Arc::clone(logs)),
@@ -327,6 +329,7 @@ fn counting_client(upstream: &HttpStub, telemetry: &TelemetryStub) -> Client {
         .telemetry_url(telemetry.url())
         .telemetry_sync_interval(Duration::from_secs(60))
         .quonfig_user_context(false)
+        .sse(false)
         .with_bootstrap_env(BootstrapEnv::Map(Arc::new(HashMap::new())));
     b.delivery_hooks.log = Some(logs());
     b.build().expect("build")
@@ -415,6 +418,92 @@ fn unversioned_redelivery_on_http_path_is_not_counted_as_guard_rejected() {
     assert_eq!(rejected, 0, "gen<=0 is not a strictly-older drop");
 }
 
+/// Go `handleSSEEnvelope` for an SSE message.
+fn sse_envelope(generation: i64) -> crate::config::ConfigEnvelope {
+    crate::config::decode_envelope(envelope(generation).as_bytes()).expect("envelope")
+}
+
+#[test]
+fn same_generation_redelivery_on_sse_path_is_not_counted_as_guard_rejected() {
+    let telemetry = TelemetryStub::start();
+    telemetry.set_default(StubStep::status(200));
+    let generation = Arc::new(AtomicI64::new(42));
+    let up = cold_etag_upstream(&generation);
+    let c = counting_client(&up, &telemetry);
+    assert_eq!(c.held_generation(), 42);
+    let installs = c.config_install_count();
+    let before = c.last_successful_refresh().expect("stamped");
+    // The SSE reconnect resend: same generation, already held.
+    std::thread::sleep(Duration::from_millis(5));
+    c.shared().install_sse(sse_envelope(42));
+    assert_eq!(
+        c.held_generation(),
+        42,
+        "a same-generation message installed"
+    );
+    assert_eq!(c.config_install_count(), installs);
+    assert!(
+        c.last_successful_refresh().expect("stamped") > before,
+        "a received-and-processed SSE message still proves liveness"
+    );
+    c.close();
+    let (events, _, rejected, primary, _) = failover_totals(&telemetry);
+    assert!(
+        events > 0,
+        "no failover event arrived: the check below would be vacuous"
+    );
+    assert_eq!(
+        rejected, 0,
+        "an equal-generation SSE re-delivery must not be counted (qfg-rr5b)"
+    );
+    assert!(primary >= 1, "init installed from the primary");
+}
+
+#[test]
+fn strictly_older_redelivery_on_sse_path_is_counted_as_guard_rejected() {
+    let telemetry = TelemetryStub::start();
+    telemetry.set_default(StubStep::status(200));
+    let generation = Arc::new(AtomicI64::new(42));
+    let up = cold_etag_upstream(&generation);
+    let c = counting_client(&up, &telemetry);
+    assert_eq!(c.held_generation(), 42);
+    let installs = c.config_install_count();
+    c.shared().install_sse(sse_envelope(41));
+    assert_eq!(
+        c.held_generation(),
+        42,
+        "the guard must still reject an older message"
+    );
+    assert_eq!(c.config_install_count(), installs);
+    c.close();
+    assert_eq!(
+        failover_totals(&telemetry).2,
+        1,
+        "one strictly older SSE message"
+    );
+}
+
+#[test]
+fn unversioned_redelivery_on_sse_path_is_not_counted_as_guard_rejected() {
+    let telemetry = TelemetryStub::start();
+    telemetry.set_default(StubStep::status(200));
+    let generation = Arc::new(AtomicI64::new(42));
+    let up = cold_etag_upstream(&generation);
+    let c = counting_client(&up, &telemetry);
+    let installs = c.config_install_count();
+    c.shared().install_sse(sse_envelope(0));
+    assert_eq!(c.held_generation(), 42);
+    assert_eq!(
+        c.config_install_count(),
+        installs,
+        "gen<=0 must not install over a held generation"
+    );
+    c.close();
+    let (events, _, rejected, ..) = failover_totals(&telemetry);
+    assert!(events > 0);
+    assert_eq!(rejected, 0, "gen<=0 is not a strictly-older drop");
+}
+
 /// The hedge counter: a cycle that fired both legs counts once.
 #[test]
 fn hedge_fired_and_resolved_from_secondary_are_counted() {
@@ -428,12 +517,21 @@ fn hedge_fired_and_resolved_from_secondary_are_counted() {
         .telemetry_url(telemetry.url())
         .telemetry_sync_interval(Duration::from_secs(60))
         .quonfig_user_context(false)
+        .sse(false)
         .with_bootstrap_env(BootstrapEnv::Map(Arc::new(HashMap::new())));
     b.delivery_hooks.log = Some(logs());
     let c = b.build().expect("build");
     // build() returns at the first install, before the cycle that made it
-    // has finished counting; let it finish before the final send.
-    std::thread::sleep(Duration::from_millis(100));
+    // has finished counting. Wait for the counts in the open window, then
+    // close (which sends them).
+    assert!(
+        poll_until(Duration::from_secs(5), || {
+            let t = c.shared().telemetry.as_ref().expect("telemetry is on");
+            let (hedge, _, _, sec) = t.failover.peek();
+            hedge == 1 && sec == 1
+        }),
+        "the cycle never recorded its counts"
+    );
     c.close();
     let (_, hedge, _, prim, sec) = failover_totals(&telemetry);
     assert_eq!((hedge, prim, sec), (1, 0, 1));
@@ -901,6 +999,7 @@ fn userinfo_url_sends_only_the_sdk_key() {
         .telemetry_url(with_userinfo(telemetry.url(), "u:p"))
         .telemetry_sync_interval(Duration::from_secs(60))
         .quonfig_user_context(false)
+        .sse(false)
         .with_bootstrap_env(BootstrapEnv::Map(Arc::new(HashMap::new())));
     b.delivery_hooks.log = Some(logs());
     let c = b.build().expect("build");
@@ -1148,6 +1247,7 @@ fn failed_build_async_does_not_block_the_callers_executor() {
         .telemetry_url(telemetry.url())
         .telemetry_sync_interval(Duration::from_secs(60))
         .quonfig_user_context(false)
+        .sse(false)
         .with_bootstrap_env(BootstrapEnv::Map(Arc::new(HashMap::new())))
         .init_timeout(Duration::from_millis(50));
     b.delivery_hooks.log = Some(logs());

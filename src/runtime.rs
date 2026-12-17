@@ -8,12 +8,18 @@ use std::cell::Cell;
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
+use std::time::Duration;
 
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 
 /// Name of the SDK runtime thread.
 pub(crate) const RUNTIME_THREAD_NAME: &str = "quonfig-sdk";
+
+/// How long stopping the runtime waits for blocking-pool work, such as a
+/// resolver stuck in getaddrinfo during an SSE reconnect (plan sections 6.1
+/// and 6.2: the SSE stop wait is 5s, as in Go `sseClient.Stop`).
+pub(crate) const RUNTIME_SHUTDOWN_BOUND: Duration = Duration::from_secs(5);
 
 thread_local! {
     static ON_SDK_THREAD: Cell<bool> = const { Cell::new(false) };
@@ -131,8 +137,11 @@ impl SdkRuntime {
                 });
                 #[cfg(feature = "test-hooks")]
                 drop(anchor_tx);
-                // Dropping the runtime cancels every task still on it.
-                drop(rt);
+                // Shutting the runtime down cancels every task still on it.
+                // A plain drop would also wait without limit for running
+                // blocking-pool work (a getaddrinfo stuck in a DNS outage);
+                // bound that wait and leave such a thread to finish alone.
+                rt.shutdown_timeout(RUNTIME_SHUTDOWN_BOUND);
             })?;
 
         let (handle, clock_origin) = match ready_rx.recv() {
@@ -205,7 +214,6 @@ impl Drop for SdkRuntime {
 mod tests {
     use super::*;
     use std::sync::mpsc;
-    use std::time::Duration;
 
     #[test]
     fn runtime_runs_on_a_named_sdk_thread() {
@@ -246,6 +254,36 @@ mod tests {
             rx.recv_timeout(Duration::from_secs(5)),
             Err(mpsc::RecvTimeoutError::Disconnected)
         );
+    }
+
+    /// Plan sections 6.1/6.2: close bounds the SSE stop at 5s. reqwest's
+    /// resolver runs getaddrinfo on the blocking pool, so a reconnect stuck
+    /// in DNS at close time must not hold the join past the bound.
+    #[test]
+    fn shutdown_is_bounded_by_a_hung_blocking_task() {
+        let mut rt = SdkRuntime::start(RuntimeOptions::default()).unwrap();
+        let (hold_tx, hold_rx) = mpsc::channel::<()>();
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        rt.handle().spawn_blocking(move || {
+            started_tx.send(()).unwrap();
+            // A stuck getaddrinfo: returns only when the test lets go.
+            let _ = hold_rx.recv();
+        });
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        let closer = thread::spawn(move || {
+            let t = std::time::Instant::now();
+            rt.shutdown();
+            done_tx.send(t.elapsed()).unwrap();
+        });
+        let took = done_rx.recv_timeout(RUNTIME_SHUTDOWN_BOUND + Duration::from_secs(3));
+        drop(hold_tx); // release the blocking thread either way
+        let took = took.expect("shutdown waited on a hung blocking task");
+        assert!(
+            took >= RUNTIME_SHUTDOWN_BOUND - Duration::from_millis(100),
+            "{took:?}"
+        );
+        closer.join().unwrap();
     }
 
     #[test]

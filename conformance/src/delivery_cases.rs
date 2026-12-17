@@ -53,6 +53,9 @@ pub(crate) fn build(
     let mut b = Client::builder()
         .sdk_key(over["sdk_key"].as_str().unwrap_or("itd-test-sdk-key"))
         .api_urls(urls)
+        // The cases are about the HTTP fetch (sdk-go's generated delivery
+        // tests set WithSSE(false) too).
+        .sse(false)
         .all_telemetry_disabled()
         .quonfig_user_context(false)
         .bootstrap_env(BootstrapEnv::from_map(HashMap::new()))
