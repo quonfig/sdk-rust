@@ -82,10 +82,12 @@ fn logs() -> Logs {
 }
 
 fn text(logs: &Logs) -> String {
-    crate::sync::lock(logs)
-        .iter()
-        .map(|(l, m)| format!("level={l} msg={m}\n"))
-        .collect()
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    for (l, m) in crate::sync::lock(logs).iter() {
+        let _ = writeln!(out, "level={l} msg={m}");
+    }
+    out
 }
 
 fn hedge_client(primary: &HttpStub, secondary: &HttpStub) -> Client {
