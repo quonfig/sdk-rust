@@ -1,12 +1,31 @@
 //! Quonfig SDK for Rust: feature flags, live config and dynamic log levels.
 //!
-//! This crate is under construction. So far a [`Client`] can load a local
-//! workspace (datadir mode) or fetch config from the delivery service
-//! (hedged primary + secondary fetch, init failure policy, manual
-//! `refresh()`, live updates over an SSE stream, and a fallback poller
-//! that keeps config fresh while the stream is down), evaluate it through
-//! the typed getters, decrypting qf1 secrets on read, and send telemetry
-//! when given an SDK key.
+//! Build one [`Client`] per process with [`Client::builder`], then read
+//! configs through the typed getters: the `_or` form (such as
+//! [`Client::get_int_or`]) returns the caller's default when there is no
+//! value, and the `Result` form (such as [`Client::get_int`]) says why.
+//! Getters are synchronous and never wait on the network; delivery (hedged
+//! HTTP fetch, an SSE stream and a fallback poller) and telemetry run on an
+//! SDK-owned background thread.
+//!
+//! ```no_run
+//! use quonfig::{Client, Contexts};
+//!
+//! # fn main() -> Result<(), quonfig::BuildError> {
+//! let client = Client::builder().build()?; // key from QUONFIG_BACKEND_SDK_KEY
+//! let ctx = Contexts::new().with("user", [("key", "u-123")]);
+//! if client.is_enabled("new-checkout", Some(&ctx)) {
+//!     // ...
+//! }
+//! let limit = client.get_int_or("api.rate-limit", Some(&ctx), 100);
+//! # let _ = limit;
+//! client.close();
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! The README covers init failure, contexts, secrets, telemetry, shutdown,
+//! logging and panics.
 
 // Internal building blocks for the client. Some are wired up by later
 // milestones, so they have no caller yet outside their own tests.
@@ -69,6 +88,12 @@ pub use telemetry::ContextTelemetryMode;
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub mod test_hooks;
+// Every Rust snippet in the README compiles as a doctest (tests/readme.rs
+// checks none is fenced out).
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
+
 #[cfg(test)]
 mod testitd;
 #[cfg(test)]
