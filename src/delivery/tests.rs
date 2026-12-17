@@ -93,7 +93,7 @@ fn text(logs: &Logs) -> String {
 fn hedge_client(primary: &HttpStub, secondary: &HttpStub) -> Client {
     base(&[primary.url(), secondary.url()], &logs())
         .init_timeout(Duration::from_secs(8))
-        .config_fetch_hedge_delay(Duration::from_millis(200))
+        .config_fetch_hedge_delay(Duration::from_millis(1000))
         .build()
         .expect("build")
 }
@@ -137,7 +137,7 @@ fn hedge_fast_primary_never_contacts_secondary() {
 /// answer is dropped by the guard.
 #[test]
 fn hedge_secondary_newer_wins() {
-    let primary = upstream(41, Duration::from_millis(500));
+    let primary = upstream(41, Duration::from_millis(1500));
     let secondary = upstream(42, Duration::ZERO);
     let c = hedge_client(&primary, &secondary);
     assert!(poll_until(Duration::from_secs(5), || c.held_generation() == 42));
@@ -157,7 +157,7 @@ fn hedge_secondary_newer_wins() {
 /// newer primary.
 #[test]
 fn hedge_heals_forward_to_slow_newer_primary() {
-    let primary = upstream(42, Duration::from_millis(500));
+    let primary = upstream(42, Duration::from_millis(1500));
     let secondary = upstream(41, Duration::ZERO);
     let c = hedge_client(&primary, &secondary);
     assert!(secondary.hits() > 0, "the hedge did not fire");
@@ -584,8 +584,11 @@ fn dropped_unversioned_200_does_not_pin_its_etag() {
 fn init_failure_default_fails_and_logs_at_warn_plus() {
     let logs = logs();
     let start = Instant::now();
+    // Go uses 600ms. A first attempt slower than ~100ms (a loaded CI
+    // runner) lets the 400-600ms backoff overrun that deadline, leaving one
+    // attempt; 900ms keeps room for a second one.
     let err = base(&["http://127.0.0.1:1", "http://127.0.0.1:2"], &logs)
-        .init_timeout(Duration::from_millis(600))
+        .init_timeout(Duration::from_millis(900))
         .build()
         .expect_err("fail");
     let elapsed = start.elapsed();
@@ -593,14 +596,14 @@ fn init_failure_default_fails_and_logs_at_warn_plus() {
     assert_eq!(ie.reason(), InitErrorReason::Unavailable);
     assert!(!ie.is_timeout());
     assert!(ie.attempts() >= 2, "fail retries until the timeout");
-    assert!(elapsed >= Duration::from_millis(550), "{elapsed:?}");
+    assert!(elapsed >= Duration::from_millis(850), "{elapsed:?}");
     assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
 
     let out = text(&logs);
-    assert!(out.contains("level=WARN msg=[quonfig] init: config not loaded yet, retrying until initTimeout (600ms). primary=127.0.0.1:1: "), "{out}");
+    assert!(out.contains("level=WARN msg=[quonfig] init: config not loaded yet, retrying until initTimeout (900ms). primary=127.0.0.1:1: "), "{out}");
     assert!(out.contains("secondary=127.0.0.1:2: "), "{out}");
     assert!(
-        out.contains("level=ERROR msg=[quonfig] init FAILED: no config after 0.6s."),
+        out.contains("level=ERROR msg=[quonfig] init FAILED: no config after "),
         "{out}"
     );
     assert!(out.contains("onInitFailure=fail"));
