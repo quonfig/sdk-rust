@@ -7,11 +7,17 @@
 const README: &str = include_str!("../README.md");
 const LIB_RS: &str = include_str!("../src/lib.rs");
 
-/// The info strings of every fenced code block in the README.
-fn fences() -> Vec<&'static str> {
+/// Fence languages that are not Rust. rustdoc compiles every other fenced
+/// block as a doctest, and a bare `ignore`, `compile_fail` or `should_panic`
+/// fence counts as Rust too, so the check below treats any fence outside this
+/// list as a Rust snippet.
+const NON_RUST: &[&str] = &["toml", "sh", "bash", "text", "console", "json"];
+
+/// The info strings of every fenced code block in `doc`.
+fn fences(doc: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut open = false;
-    for line in README.lines() {
+    for line in doc.lines() {
         if let Some(info) = line.trim_start().strip_prefix("```") {
             if !open {
                 out.push(info.trim());
@@ -19,8 +25,34 @@ fn fences() -> Vec<&'static str> {
             open = !open;
         }
     }
-    assert!(!open, "README.md has an unclosed code fence");
+    assert!(!open, "README has an unclosed code fence");
     out
+}
+
+/// Counts the Rust snippets in `doc` that rustdoc compiles, or names the first
+/// fence that would make rustdoc skip compiling a snippet.
+fn compiled_rust_snippets(doc: &str) -> Result<usize, String> {
+    let mut count = 0;
+    for info in fences(doc) {
+        let tokens: Vec<&str> = info
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|t| !t.is_empty())
+            .collect();
+        if tokens.len() == 1 && NON_RUST.contains(&tokens[0]) {
+            continue;
+        }
+        if tokens.first() != Some(&"rust")
+            || !tokens[1..]
+                .iter()
+                .all(|t| matches!(*t, "no_run" | "should_panic"))
+        {
+            return Err(format!(
+                "README snippet fenced `{info}`: fence Rust as `rust`, `rust,no_run` or `rust,should_panic` so it stays compiled, or use one of {NON_RUST:?}"
+            ));
+        }
+        count += 1;
+    }
+    Ok(count)
 }
 
 #[test]
@@ -33,23 +65,32 @@ fn lib_rs_compiles_the_readme_as_doctests() {
 
 #[test]
 fn every_rust_snippet_is_compiled() {
-    let rust: Vec<_> = fences()
-        .into_iter()
-        .filter(|f| f.split(',').next() == Some("rust"))
-        .collect();
+    let n = compiled_rust_snippets(README).unwrap_or_else(|e| panic!("{e}"));
     assert!(
-        rust.len() >= 10,
-        "expected the README to carry at least 10 Rust snippets, found {}",
-        rust.len()
+        n >= 10,
+        "expected the README to carry at least 10 Rust snippets, found {n}"
     );
-    for info in &rust {
-        for attr in info.split(',').skip(1) {
-            assert!(
-                matches!(attr.trim(), "no_run" | "should_panic"),
-                "README snippet fenced `{info}`: only no_run and should_panic keep it compiled"
-            );
-        }
+}
+
+#[test]
+fn the_snippet_check_flags_fences_that_skip_compilation() {
+    for fence in [
+        "ignore",
+        "compile_fail",
+        "rust,ignore",
+        "rust,edition2021",
+        "",
+        "text,ignore",
+        "should_panic",
+    ] {
+        let doc = format!("```toml\na = 1\n```\n\n```{fence}\nfn main() {{}}\n```\n");
+        assert!(
+            compiled_rust_snippets(&doc).is_err(),
+            "a fence of `{fence}` must be flagged"
+        );
     }
+    let ok = "```rust,no_run\nfn main() {}\n```\n```rust\nfn main() {}\n```\n```sh\nls\n```\n";
+    assert_eq!(compiled_rust_snippets(ok), Ok(2));
 }
 
 #[test]
