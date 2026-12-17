@@ -133,9 +133,12 @@ jobs:
         if: env.HAS_REPO_TOKEN == 'true'
         working-directory: sdk-rust
         env:
-          # Bound each rig under the job's timeout-minutes, so a stuck
-          # scenario fails inside the job and the log upload still runs.
-          CHAOS_TIMEOUT: 12m
+          # Bound each rig so a stuck scenario fails inside the job and the
+          # log upload still runs. The script applies this once per rig, one
+          # after the other (plus --kill-after=1m), so two rigs at 9m each
+          # plus the builds and the toxiproxy pull fit timeout-minutes: 30.
+          # Each rig takes about 90s when healthy.
+          CHAOS_TIMEOUT: 8m
         run: ./scripts/run-failover-chaos.sh
 
       - name: Upload chaos logs on failure

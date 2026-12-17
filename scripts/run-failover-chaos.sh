@@ -17,9 +17,12 @@
 #
 # Env knobs:
 #   CHAOS_RUN         which rigs: "failover", "ordering" or "all" (default all)
-#   CHAOS_ONLY        comma list of scenario numbers, e.g. "f02,o03"
+#   CHAOS_ONLY        comma list of scenario numbers, e.g. "f02,o03". Under
+#                     CHAOS_RUN=all only the rigs it names run (f = failover,
+#                     o = ordering), so CHAOS_ONLY=o02 runs just the ordering rig.
 #   CHAOS_SKIP        comma list of scenario numbers to skip, e.g. "o01"
-#   CHAOS_TIMEOUT     bound on the scenario run (default 15m, sdk-go GO_TEST_TIMEOUT)
+#   CHAOS_TIMEOUT     bound on each rig's run (default 15m, sdk-go GO_TEST_TIMEOUT)
+#   CHAOS_LIST_RIGS   set to 1 to print the rigs that would run and exit
 #   QUONFIG_ITD_DIR   integration-test-data checkout (default ../integration-test-data)
 #   API_DELIVERY_DIR  api-delivery checkout (default ../api-delivery)
 #
@@ -62,6 +65,25 @@ case "$CHAOS_RUN" in
     exit 1
     ;;
 esac
+
+# A rig whose scenarios CHAOS_ONLY leaves out would select nothing and fail
+# (runner.rs asserts ran > 0), so under CHAOS_RUN=all keep only the rigs
+# CHAOS_ONLY names. An explicit CHAOS_RUN is honoured as given.
+if [[ "$CHAOS_RUN" == "all" && -n "${CHAOS_ONLY:-}" ]]; then
+  picked=()
+  [[ ",${CHAOS_ONLY// /}," == *,f* ]] && picked+=(chaos::failover::chaos_failover)
+  [[ ",${CHAOS_ONLY// /}," == *,o* ]] && picked+=(chaos::failover::chaos_ordering)
+  if [[ ${#picked[@]} -eq 0 ]]; then
+    echo "CHAOS_ONLY=$CHAOS_ONLY names no failover (fNN) or ordering (oNN) scenario" >&2
+    exit 1
+  fi
+  TESTS=("${picked[@]}")
+fi
+
+if [[ "${CHAOS_LIST_RIGS:-}" == "1" ]]; then
+  printf '%s\n' "${TESTS[@]}"
+  exit 0
+fi
 
 # GNU coreutils timeout (Ubuntu runners); gtimeout on macOS with coreutils.
 if command -v timeout >/dev/null 2>&1; then
