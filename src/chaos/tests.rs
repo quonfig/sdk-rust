@@ -212,6 +212,17 @@ fn layer2_restarts_come_from_the_supervisor() {
     assert_eq!(r.verdict, Verdict::Fail, "{}", r.why);
 }
 
+/// A number literal out of i64 range fails the leaf instead of reading as
+/// 0 (which would pass `== 0` vacuously).
+#[test]
+fn out_of_range_number_fails_the_leaf() {
+    let p = Probe::new();
+    p.set_init_state("returned");
+    let r = eval("client.readyEventCount() == 99999999999999999999", &p);
+    assert_eq!(r.verdict, Verdict::Fail);
+    assert!(r.why.contains("out of range"), "{}", r.why);
+}
+
 #[test]
 fn unrecognized_expression_fails() {
     let r = eval("client.somethingNew() == 1", &Probe::new());

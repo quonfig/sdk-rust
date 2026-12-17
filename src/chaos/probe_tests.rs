@@ -232,6 +232,13 @@ fn process_still_alive_reads_the_sdk_threads() {
         .build()
         .expect("build");
     p.bind_returned_client(c.clone());
+    // build() does not wait for the delivery of a delivery-mode install.
+    assert!(
+        poll_until(Duration::from_secs(5), || {
+            crate::test_hooks::config_update_counts(&c).1 >= 1
+        }),
+        "the callback never ran"
+    );
     for expr in [
         "client.processStillAlive() == true",
         "client.sdkMetric('quonfig_sdk_callback_errors_total', callback='on_config_update') >= 1",
@@ -325,6 +332,8 @@ fn sdk_log_callback_regex_matches_the_callback_panic_line() {
         .expect("build");
     p.bind_returned_client(c.clone());
     let expr = "client.sdkLog('error', /callback|onConfigUpdate/i) >= 1";
+    // build() does not wait for the delivery of a delivery-mode install.
+    poll_until(Duration::from_secs(5), || eval(expr, &p).0 == Verdict::Pass);
     let (v, why) = eval(expr, &p);
     assert_eq!(v, Verdict::Pass, "{why}\nlines: {:#?}", p.log_lines());
     c.close();

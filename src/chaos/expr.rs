@@ -298,8 +298,17 @@ fn eq_op(op: &str, equal: bool) -> bool {
     equal == (op == "==")
 }
 
-fn int(s: &str) -> i64 {
-    s.parse().unwrap_or_default()
+/// A number literal from the expression, or the leaf's failure: an
+/// out-of-range literal must never read as 0 and pass vacuously.
+macro_rules! int {
+    ($s:expr) => {
+        match ($s).parse::<i64>() {
+            Ok(n) => n,
+            Err(_) => {
+                return ExprResult::fail(format!("number {:?} is out of range", $s));
+            }
+        }
+    };
 }
 
 #[allow(clippy::too_many_lines)] // one arm per vocabulary shape, as in Go
@@ -338,7 +347,7 @@ fn eval_leaf(expr: &str, ec: &mut EvalCtx<'_>) -> ExprResult {
     if let Some(m) = HELD_GEN.captures(expr) {
         return match p.held_generation() {
             Ok(got) => ExprResult::leaf(
-                cmp(&m[1], got, int(&m[2])),
+                cmp(&m[1], got, int!(&m[2])),
                 format!("heldGeneration={got} {} {}", &m[1], &m[2]),
             ),
             Err(e) => no_client(&e),
@@ -347,7 +356,7 @@ fn eval_leaf(expr: &str, ec: &mut EvalCtx<'_>) -> ExprResult {
     if let Some(m) = INSTALL_COUNT.captures(expr) {
         return match p.config_install_count() {
             Ok(got) => ExprResult::leaf(
-                cmp(&m[1], got, int(&m[2])),
+                cmp(&m[1], got, int!(&m[2])),
                 format!("configInstallCount={got} {} {}", &m[1], &m[2]),
             ),
             Err(e) => no_client(&e),
@@ -386,7 +395,7 @@ fn eval_leaf(expr: &str, ec: &mut EvalCtx<'_>) -> ExprResult {
                 let now = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
-                let threshold = now - int(&m[2]);
+                let threshold = now - int!(&m[2]);
                 ExprResult::leaf(
                     cmp(&m[1], last, threshold),
                     format!(
@@ -410,7 +419,7 @@ fn eval_leaf(expr: &str, ec: &mut EvalCtx<'_>) -> ExprResult {
                 &m[1]
             )),
             Ok(Some(got)) => {
-                let want = int(&m[5]) as f64;
+                let want = int!(&m[5]) as f64;
                 ExprResult::leaf(
                     cmp(&m[4], got, want),
                     format!(
@@ -422,7 +431,7 @@ fn eval_leaf(expr: &str, ec: &mut EvalCtx<'_>) -> ExprResult {
         };
     }
     if let Some(m) = SDK_METRIC_RISE.captures(expr) {
-        return eval_rise(expr, &m[1], &m[2], int(&m[3]) as f64, ec);
+        return eval_rise(expr, &m[1], &m[2], int!(&m[3]) as f64, ec);
     }
     if SERVER_METRIC.is_match(expr) {
         return ExprResult::skip(expr, SERVER_METRIC_SKIP_REASON);
@@ -442,7 +451,7 @@ fn eval_leaf(expr: &str, ec: &mut EvalCtx<'_>) -> ExprResult {
         };
         let n = i64::try_from(p.sdk_log_matches(lvl, &rx)).unwrap_or(i64::MAX);
         return ExprResult::leaf(
-            cmp(&m[4], n, int(&m[5])),
+            cmp(&m[4], n, int!(&m[5])),
             format!("sdkLog({level},/{pattern}/{flags})={n} {} {}", &m[4], &m[5]),
         );
     }
@@ -465,7 +474,7 @@ fn eval_leaf(expr: &str, ec: &mut EvalCtx<'_>) -> ExprResult {
     if let Some(m) = READY_EVENTS.captures(expr) {
         let got = i64::try_from(p.ready_event_count()).unwrap_or(i64::MAX);
         return ExprResult::leaf(
-            cmp(&m[1], got, int(&m[2])),
+            cmp(&m[1], got, int!(&m[2])),
             format!("readyEventCount={got} {} {}", &m[1], &m[2]),
         );
     }
