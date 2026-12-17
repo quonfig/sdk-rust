@@ -141,6 +141,15 @@ impl Supervisor {
         false
     }
 
+    /// Counts one restart of `layer`, as a worker restart does (chaos
+    /// probe tests; Go `incRestartTotal`).
+    #[cfg(all(test, feature = "test-hooks"))]
+    pub(crate) fn inc_restart_total(&self, layer: u8) {
+        if let Some(c) = self.restarts.get(usize::from(layer)) {
+            c.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// `worker_restart_total{layer}`; 0 for an unknown layer.
     #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn restart_total(&self, layer: u8) -> u64 {

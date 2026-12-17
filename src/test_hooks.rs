@@ -147,7 +147,7 @@ impl std::fmt::Debug for DeliveryHooks {
 }
 
 impl DeliveryHooks {
-    /// Captures delivery and init log lines into `sink` instead of the
+    /// Captures delivery, init and `on_config_update` log lines into `sink` instead of the
     /// `log` facade.
     pub fn capture_logs(mut self, sink: Arc<Mutex<Vec<(log::Level, String)>>>) -> Self {
         self.0.log = Some(sink);

@@ -168,6 +168,13 @@ impl SdkRuntime {
         })
     }
 
+    /// Whether the runtime thread is still running (the chaos
+    /// `processStillAlive()` probe).
+    #[cfg(all(test, feature = "test-hooks"))]
+    pub(crate) fn thread_alive(&self) -> bool {
+        self.thread.as_ref().is_some_and(|t| !t.is_finished())
+    }
+
     /// Handle for spawning work onto the SDK runtime.
     pub(crate) fn handle(&self) -> &Handle {
         &self.handle

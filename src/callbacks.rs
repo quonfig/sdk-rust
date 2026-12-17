@@ -21,6 +21,7 @@ use std::thread::{self, JoinHandle};
 
 use crate::runtime::{LiveThread, mark_sdk_thread, on_sdk_thread};
 use crate::sync::lock;
+use crate::telemetry::transport::Logger;
 
 /// Name of the callback thread.
 pub(crate) const CALLBACK_THREAD_NAME: &str = "quonfig-callbacks";
@@ -54,8 +55,9 @@ pub(crate) struct Callbacks {
 }
 
 impl Callbacks {
-    /// Starts the callback thread for `f`.
-    pub(crate) fn start(f: ConfigUpdateFn) -> std::io::Result<(Self, JoinHandle<()>)> {
+    /// Starts the callback thread for `f`, logging through `log` (the
+    /// client's delivery logger, so a test capture sees the panic line).
+    pub(crate) fn start(f: ConfigUpdateFn, log: Logger) -> std::io::Result<(Self, JoinHandle<()>)> {
         let (tx, rx) = channel::<Delivery>();
         let stats = Arc::new(CallbackStats::default());
         let thread_stats = Arc::clone(&stats);
@@ -65,7 +67,7 @@ impl Callbacks {
             .spawn(move || {
                 let _live = live;
                 mark_sdk_thread();
-                run(&f, &rx, &thread_stats);
+                run(&f, &rx, &thread_stats, &log);
             })?;
         Ok((
             Self {
@@ -117,7 +119,7 @@ impl Callbacks {
     }
 }
 
-fn run(f: &ConfigUpdateFn, rx: &Receiver<Delivery>, stats: &CallbackStats) {
+fn run(f: &ConfigUpdateFn, rx: &Receiver<Delivery>, stats: &CallbackStats, log: &Logger) {
     // Ends when every sender is gone, after the queue drains.
     while let Ok(delivery) = rx.recv() {
         if !delivery.run {
@@ -128,9 +130,10 @@ fn run(f: &ConfigUpdateFn, rx: &Receiver<Delivery>, stats: &CallbackStats) {
         }
         if catch_unwind(AssertUnwindSafe(|| f())).is_err() {
             stats.errors.fetch_add(1, Ordering::Relaxed);
-            log::error!(
-                target: "quonfig",
+            log.log(
+                log::Level::Error,
                 "quonfig: on_config_update callback panicked; SDK continuing callback=on_config_update"
+                    .into(),
             );
         }
         stats.deliveries.fetch_add(1, Ordering::Relaxed);
