@@ -64,6 +64,7 @@ pub(crate) struct SseMetrics {
 }
 
 /// What the worker needs (Go `sseClientConfig`).
+#[derive(Clone)]
 pub(crate) struct SseConfig {
     /// The full stream URL, path included.
     pub(crate) url: String,
@@ -360,6 +361,10 @@ impl Worker {
     async fn run(mut self, mut stop: watch::Receiver<bool>) {
         let mut delay = self.cfg.initial_delay;
         loop {
+            // A stop that raced the backoff timer: no further attempt.
+            if *stop.borrow() {
+                break;
+            }
             let ok = self.connect_once(&mut stop).await;
             if *stop.borrow() {
                 break;
@@ -561,7 +566,7 @@ impl Drop for Worker {
 }
 
 /// Resolves once a stop is signalled (or its sender is gone).
-async fn stopped(rx: &mut watch::Receiver<bool>) {
+pub(crate) async fn stopped(rx: &mut watch::Receiver<bool>) {
     loop {
         if *rx.borrow_and_update() {
             return;

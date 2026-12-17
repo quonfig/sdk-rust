@@ -57,6 +57,8 @@ fn base(urls: &[&str], logs: &Logs) -> ClientBuilder {
         .all_telemetry_disabled()
         .quonfig_user_context(false)
         .sse(false)
+        // Refresh is driven by hand: no fallback poller cycles.
+        .fallback_poll(false, Duration::ZERO)
         .with_bootstrap_env(BootstrapEnv::Map(Arc::new(HashMap::new())));
     b.delivery_hooks = DeliveryTestHooks {
         log: Some(Arc::clone(logs)),
@@ -330,6 +332,8 @@ fn counting_client(upstream: &HttpStub, telemetry: &TelemetryStub) -> Client {
         .telemetry_sync_interval(Duration::from_secs(60))
         .quonfig_user_context(false)
         .sse(false)
+        // Refresh is driven by hand: no fallback poller cycles.
+        .fallback_poll(false, Duration::ZERO)
         .with_bootstrap_env(BootstrapEnv::Map(Arc::new(HashMap::new())));
     b.delivery_hooks.log = Some(logs());
     b.build().expect("build")
@@ -518,6 +522,8 @@ fn hedge_fired_and_resolved_from_secondary_are_counted() {
         .telemetry_sync_interval(Duration::from_secs(60))
         .quonfig_user_context(false)
         .sse(false)
+        // Refresh is driven by hand: no fallback poller cycles.
+        .fallback_poll(false, Duration::ZERO)
         .with_bootstrap_env(BootstrapEnv::Map(Arc::new(HashMap::new())));
     b.delivery_hooks.log = Some(logs());
     let c = b.build().expect("build");
@@ -1000,6 +1006,8 @@ fn userinfo_url_sends_only_the_sdk_key() {
         .telemetry_sync_interval(Duration::from_secs(60))
         .quonfig_user_context(false)
         .sse(false)
+        // Refresh is driven by hand: no fallback poller cycles.
+        .fallback_poll(false, Duration::ZERO)
         .with_bootstrap_env(BootstrapEnv::Map(Arc::new(HashMap::new())));
     b.delivery_hooks.log = Some(logs());
     let c = b.build().expect("build");
@@ -1248,6 +1256,8 @@ fn failed_build_async_does_not_block_the_callers_executor() {
         .telemetry_sync_interval(Duration::from_secs(60))
         .quonfig_user_context(false)
         .sse(false)
+        // Refresh is driven by hand: no fallback poller cycles.
+        .fallback_poll(false, Duration::ZERO)
         .with_bootstrap_env(BootstrapEnv::Map(Arc::new(HashMap::new())))
         .init_timeout(Duration::from_millis(50));
     b.delivery_hooks.log = Some(logs());

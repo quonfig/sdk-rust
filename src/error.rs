@@ -161,6 +161,8 @@ pub struct FetchError {
     message: String,
     status: Option<u16>,
     auth_rejected: bool,
+    /// The primary's `host[:port]` for an auth rejection.
+    host: Option<String>,
 }
 
 impl FetchError {
@@ -169,17 +171,24 @@ impl FetchError {
             message,
             status,
             auth_rejected: false,
+            host: None,
         }
     }
 
     /// No leg answered 200 or 304 and the primary answered 401, 403, 404 or
     /// 410 (Go `authRejectedError`).
-    pub(crate) fn auth_rejected(message: String, status: u16, _host: String) -> Self {
+    pub(crate) fn auth_rejected(message: String, status: u16, host: String) -> Self {
         Self {
             message,
             status: Some(status),
             auth_rejected: true,
+            host: Some(host),
         }
+    }
+
+    /// The primary's host of an auth rejection, for the auth-failed ERROR.
+    pub(crate) fn auth_host(&self) -> Option<&str> {
+        self.host.as_deref()
     }
 
     pub(crate) fn closed() -> Self {

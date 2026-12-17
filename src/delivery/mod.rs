@@ -5,7 +5,9 @@
 
 pub(crate) mod cycle;
 pub(crate) mod init;
+pub(crate) mod poller;
 pub(crate) mod sse;
+pub(crate) mod supervisor;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -399,6 +401,10 @@ pub(crate) fn host_of(raw: &str) -> String {
     redact_url(raw)
 }
 
+#[cfg(test)]
+mod auth_failed_tests;
+#[cfg(test)]
+mod poller_client_tests;
 #[cfg(test)]
 mod sse_client_tests;
 #[cfg(test)]

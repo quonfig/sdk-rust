@@ -60,7 +60,6 @@ follows [Semantic Versioning](https://semver.org/).
   `Client::refresh`, `wait_for_ready` / `wait_for_ready_async`,
   `last_successful_refresh` and `resolved_from`. Init log lines are sdk-go's.
   Errors and logs never carry URL userinfo, the SDK key or a response body.
-  The fallback poller comes later.
 - Live updates over SSE: once the first config is installed (or `Continue`
   returned an empty client) the client keeps a stream open to `stream.` plus
   the primary host, HTTP/1.1 only (ALPN `http/1.1`), and installs each event
@@ -72,3 +71,17 @@ follows [Semantic Versioning](https://semver.org/).
   `Client::connection_state` (`ConnectionState`) and
   `Client::sse_failed_over_to_secondary` (always false: the stream stays on the
   primary).
+- Fallback poller: while the stream has not been connected for 2 minutes (or
+  from the start with `sse(false)`), the client fetches config every
+  `fallback_poll` interval (default on, 60s) through the hedged fetch, and
+  `connection_state` reports `FallingBack`; it stops when the stream connects
+  again. `ClientBuilder::fallback_poll(enabled, interval)` (a zero interval
+  while enabled is `BuildError::Config`), `Client::fallback_poller_active`, and
+  one startup line naming the refresh mode. A worker that panics or returns an
+  error is restarted with backoff (500ms doubling to 30s).
+- Auth-failed: when the primary rejects a background fetch with 401, 403, 404
+  or 410 and no leg returns config, the client logs one ERROR (status and host, never the
+  key), stops the stream and the poller, reports `Disconnected`, and retries
+  with one fetch every 150s to 300s (or the poll interval, when longer). The
+  first accepted fetch installs, logs one INFO, and restarts the stream from
+  its base backoff.
