@@ -26,10 +26,11 @@ use std::time::{Duration, Instant};
 use super::events::validate_events;
 use super::expr::{EvalCtx, evaluate};
 use super::probe::Probe;
-use super::scenario::{Event, Process, ScenarioRun, Setup, parse_scenario};
+use super::scenario::{Event, Inject, Process, ScenarioRun, Setup, parse_scenario};
 use super::step::{ExpState, Report, SkipTally, finish, report_expectation, step};
 use super::toxiproxy::{
-    HTTP_PROXY, InjectionState, SSE_PROXY, ToxOp, Toxiproxy, plan_clear, plan_inject,
+    FailoverPlan, HTTP_PROXY, InjectionState, SSE_PROXY, ToxOp, Toxiproxy, plan_clear,
+    plan_failover_inject, plan_inject,
 };
 use crate::sync::lock;
 use crate::{Client, ClientBuilder, OnInitFailure};
@@ -100,7 +101,7 @@ pub(crate) fn selected(num: &str, only: &[String], skip: &[String]) -> bool {
     (only.is_empty() || only.iter().any(|o| o == num)) && !skip.iter().any(|s| s == num)
 }
 
-fn env_or(k: &str, default: &str) -> String {
+pub(super) fn env_or(k: &str, default: &str) -> String {
     std::env::var(k)
         .ok()
         .filter(|v| !v.is_empty())
@@ -146,6 +147,60 @@ impl Events {
                 events.run(&ev);
             }
         })
+    }
+
+    /// Applies a failover-rig inject now (the call returns once toxiproxy
+    /// has confirmed it, so a pre-init fault is in place before the
+    /// client's first fetch) and returns the thread that undoes it after
+    /// the alias's own duration, or at once when the scenario ends.
+    pub(crate) fn failover_inject(self: &Arc<Self>, inj: &Inject) -> JoinHandle<()> {
+        let plan = self.apply_failover(inj);
+        let events = Arc::clone(self);
+        std::thread::spawn(move || {
+            if let Some((plan, at)) = plan {
+                events.restore_failover(&plan, at);
+            }
+        })
+    }
+
+    /// Runs a failover-rig inject on its own thread at `baseline + at_ms`,
+    /// unless the scenario ends first, then undoes it after its duration.
+    pub(crate) fn schedule_failover(self: &Arc<Self>, ev: Event) -> JoinHandle<()> {
+        let events = Arc::clone(self);
+        std::thread::spawn(move || {
+            let Some(inj) = &ev.inject else {
+                events.fail(format!("failover event without inject: {ev:?}"));
+                return;
+            };
+            if !events.wait_until(events.baseline + Duration::from_millis(ev.at_ms)) {
+                return;
+            }
+            if let Some((plan, at)) = events.apply_failover(inj) {
+                events.restore_failover(&plan, at);
+            }
+        })
+    }
+
+    fn apply_failover(&self, inj: &Inject) -> Option<(FailoverPlan, Instant)> {
+        match plan_failover_inject(inj) {
+            Ok(plan) => {
+                let at = Instant::now() + plan.restore_after;
+                self.apply_all(&plan.apply);
+                self.log(&format!("inject {inj:?}"));
+                Some((plan, at))
+            }
+            Err(e) => {
+                self.fail(e);
+                None
+            }
+        }
+    }
+
+    fn restore_failover(&self, plan: &FailoverPlan, at: Instant) {
+        // Restore even when the scenario has ended: no fault outlives it.
+        let _ = self.wait_until(at);
+        self.apply_all(&plan.restore);
+        self.log("restore");
     }
 
     /// The admin-API failures so far.
@@ -388,49 +443,7 @@ fn run_scenario(rig: &Rig, run: &ScenarioRun, tally: &mut SkipTally) -> Report {
         .map(|ev| events.schedule(ev))
         .collect();
 
-    let wall = wall_clock(&run.setup);
-    let baseline = events.baseline;
-    let deadline = baseline + wall;
-    let mut states: Vec<ExpState> = run
-        .expectations
-        .iter()
-        .cloned()
-        .map(ExpState::new)
-        .collect();
-    let mut tick = 0u32;
-    loop {
-        let now = Instant::now();
-        if now >= deadline {
-            break;
-        }
-        let elapsed = now - baseline;
-        let rs = probe.runner_state();
-        for s in &mut states {
-            let assert = s.exp.assert.clone();
-            step(s, elapsed, &rs, |rise| {
-                evaluate(
-                    &assert,
-                    &mut EvalCtx {
-                        probe: &probe,
-                        rise: Some(rise),
-                    },
-                )
-            });
-        }
-        if states.iter().all(ExpState::terminal) {
-            break;
-        }
-        tick += 1;
-        let next = baseline + rig.poll * tick;
-        if let Some(d) = next.checked_duration_since(Instant::now()) {
-            std::thread::sleep(d);
-        }
-    }
-    // Anything still not terminal is a FAIL, or NOT_APPLICABLE under
-    // Timeline rule 5.
-    for s in &mut states {
-        finish(s);
-    }
+    let states = evaluate_expectations(&probe, run, events.baseline, rig.poll);
 
     events.cancel();
     for t in threads {
@@ -452,6 +465,76 @@ fn run_scenario(rig: &Rig, run: &ScenarioRun, tally: &mut SkipTally) -> Report {
         }
     }
 
+    summarize(&mut out, tally, &states, &probe);
+    if let Ok(c) = probe.client() {
+        c.close();
+    }
+    probe.set_client(None);
+    out
+}
+
+/// Ticks every expectation of `run` every `poll` from `baseline` until all
+/// are terminal or the wall clock runs out, then finishes the rest: still
+/// open is a FAIL, or NOT_APPLICABLE under Timeline rule 5.
+pub(super) fn evaluate_expectations(
+    probe: &Arc<Probe>,
+    run: &ScenarioRun,
+    baseline: Instant,
+    poll: Duration,
+) -> Vec<ExpState> {
+    let deadline = baseline + wall_clock(&run.setup);
+    let mut states: Vec<ExpState> = run
+        .expectations
+        .iter()
+        .cloned()
+        .map(ExpState::new)
+        .collect();
+    let mut tick = 0u32;
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let elapsed = now - baseline;
+        let rs = probe.runner_state();
+        for s in &mut states {
+            let assert = s.exp.assert.clone();
+            step(s, elapsed, &rs, |rise| {
+                evaluate(
+                    &assert,
+                    &mut EvalCtx {
+                        probe,
+                        rise: Some(rise),
+                    },
+                )
+            });
+        }
+        if states.iter().all(ExpState::terminal) {
+            break;
+        }
+        tick += 1;
+        let next = baseline + poll * tick;
+        if let Some(d) = next.checked_duration_since(Instant::now()) {
+            std::thread::sleep(d);
+        }
+    }
+    // Anything still not terminal is a FAIL, or NOT_APPLICABLE under
+    // Timeline rule 5.
+    for s in &mut states {
+        finish(s);
+    }
+
+    states
+}
+
+/// Appends each expectation's verdict, the scenario summary and, when the
+/// scenario failed, the last SDK log lines.
+pub(super) fn summarize(
+    out: &mut Report,
+    tally: &mut SkipTally,
+    states: &[ExpState],
+    probe: &Probe,
+) {
     let (mut pass, mut failed, mut skipped, mut na) = (0, 0, 0, 0);
     for (i, s) in states.iter().enumerate() {
         match s.verdict() {
@@ -460,7 +543,7 @@ fn run_scenario(rig: &Rig, run: &ScenarioRun, tally: &mut SkipTally) -> Report {
             super::expr::Verdict::NotApplicable => na += 1,
             _ => failed += 1,
         }
-        report_expectation(&mut out, tally, i, s);
+        report_expectation(out, tally, i, s);
     }
     out.lines.push(format!(
         "scenario summary: {pass} passed, {failed} failed, {skipped} skipped, {na} not applicable ({})",
@@ -474,11 +557,76 @@ fn run_scenario(rig: &Rig, run: &ScenarioRun, tally: &mut SkipTally) -> Report {
             out.lines.push(format!("  {level} {msg}"));
         }
     }
-    if let Ok(c) = probe.client() {
-        c.close();
+}
+
+/// Runs every test of every scenario file under ITD `dir` that
+/// `CHAOS_ONLY`/`CHAOS_SKIP` select, through `run_one`, and fails when any
+/// failed or none was selected.
+pub(super) fn run_scenario_files(
+    dir: &[&str],
+    mut run_one: impl FnMut(&ScenarioRun, &mut SkipTally) -> Report,
+) {
+    let dir = crate::testitd::itd_path(dir);
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("read {}: {e}", dir.display()))
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "yaml"))
+        .collect();
+    files.sort();
+    let only = split_csv(&std::env::var("CHAOS_ONLY").unwrap_or_default());
+    let skip = split_csv(&std::env::var("CHAOS_SKIP").unwrap_or_default());
+
+    let mut tally = SkipTally::default();
+    let mut failures = Vec::new();
+    let mut ran = 0;
+    for file in files {
+        let base = file
+            .file_name()
+            .map(|f| f.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if !selected(scenario_number(&base), &only, &skip) {
+            continue;
+        }
+        let yaml = std::fs::read_to_string(&file)
+            .unwrap_or_else(|e| panic!("read {}: {e}", file.display()));
+        // A file that does not parse fails on its own, as Go's per-file
+        // t.Fatalf does; the later scenarios still run.
+        let scenario = match parse_scenario(&yaml) {
+            Ok(s) => s,
+            Err(e) => {
+                ran += 1;
+                eprintln!("--- FAIL: {base}: parse: {e}");
+                failures.push(format!("{base} (parse: {e})"));
+                continue;
+            }
+        };
+        for run in &scenario.tests {
+            ran += 1;
+            eprintln!("=== RUN {base} / {}", run.name);
+            let report = run_one(run, &mut tally);
+            for l in &report.lines {
+                eprintln!("    {l}");
+            }
+            let verdict = if report.failed { "FAIL" } else { "ok" };
+            eprintln!("--- {verdict}: {base} / {}", run.name);
+            if report.failed {
+                failures.push(format!("{base} / {}", run.name));
+            }
+        }
     }
-    probe.set_client(None);
-    out
+    let mut end = Report::default();
+    tally.report(&mut end);
+    for l in &end.lines {
+        eprintln!("{l}");
+    }
+    assert!(ran > 0, "CHAOS_ONLY/CHAOS_SKIP selected no scenario");
+    assert!(
+        failures.is_empty(),
+        "{} chaos test(s) failed:\n  {}",
+        failures.len(),
+        failures.join("\n  ")
+    );
 }
 
 fn port_of(url: &str) -> u16 {
@@ -522,65 +670,7 @@ fn chaos_single_upstream() {
         poll: Duration::from_millis(poll_ms.max(1)),
     };
 
-    let dir = crate::testitd::itd_path(&["chaos", "scenarios"]);
-    let mut files: Vec<_> = std::fs::read_dir(&dir)
-        .unwrap_or_else(|e| panic!("read {}: {e}", dir.display()))
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x == "yaml"))
-        .collect();
-    files.sort();
-    let only = split_csv(&std::env::var("CHAOS_ONLY").unwrap_or_default());
-    let skip = split_csv(&std::env::var("CHAOS_SKIP").unwrap_or_default());
-
-    let mut tally = SkipTally::default();
-    let mut failures = Vec::new();
-    let mut ran = 0;
-    for file in files {
-        let base = file
-            .file_name()
-            .map(|f| f.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        if !selected(scenario_number(&base), &only, &skip) {
-            continue;
-        }
-        let yaml = std::fs::read_to_string(&file)
-            .unwrap_or_else(|e| panic!("read {}: {e}", file.display()));
-        // A file that does not parse fails on its own, as Go's per-file
-        // t.Fatalf does; the later scenarios still run.
-        let scenario = match parse_scenario(&yaml) {
-            Ok(s) => s,
-            Err(e) => {
-                ran += 1;
-                eprintln!("--- FAIL: {base}: parse: {e}");
-                failures.push(format!("{base} (parse: {e})"));
-                continue;
-            }
-        };
-        for run in &scenario.tests {
-            ran += 1;
-            eprintln!("=== RUN {base} / {}", run.name);
-            let report = run_scenario(&rig, run, &mut tally);
-            for l in &report.lines {
-                eprintln!("    {l}");
-            }
-            let verdict = if report.failed { "FAIL" } else { "ok" };
-            eprintln!("--- {verdict}: {base} / {}", run.name);
-            if report.failed {
-                failures.push(format!("{base} / {}", run.name));
-            }
-        }
-    }
-    let mut end = Report::default();
-    tally.report(&mut end);
-    for l in &end.lines {
-        eprintln!("{l}");
-    }
-    assert!(ran > 0, "CHAOS_ONLY/CHAOS_SKIP selected no scenario");
-    assert!(
-        failures.is_empty(),
-        "{} chaos test(s) failed:\n  {}",
-        failures.len(),
-        failures.join("\n  ")
-    );
+    run_scenario_files(&["chaos", "scenarios"], |run, tally| {
+        run_scenario(&rig, run, tally)
+    });
 }

@@ -11,25 +11,32 @@
 //! - `toxiproxy`: the toxiproxy admin client and inject translation.
 //! - `runner`: the single-upstream rig (milestone 10b), an `#[ignore]`d
 //!   test run by `scripts/run-chaos.sh` against toxiproxy and api-delivery.
+//! - `failover`: the failover and ordering rigs (milestone 10c), `#[ignore]`d
+//!   tests run by `scripts/run-failover-chaos.sh`; they spawn their own
+//!   api-delivery upstreams.
 //!
 //! Compiled only for `cargo test` with the hidden `test-hooks` feature (no
 //! custom `--cfg`), so `cargo clippy --all-targets --all-features` lints it
 //! on every PR. Everything but the `#[ignore]`d runner runs without
-//! toxiproxy or api-delivery; the failover and ordering rig is milestone 10c.
+//! toxiproxy or api-delivery.
 
 pub(crate) mod events;
 pub(crate) mod expr;
+#[cfg(test)]
+mod failover;
 pub(crate) mod probe;
 #[cfg(test)]
 mod runner;
-// The failover-only fields are read by the 10c rig; until then they are
-// only decoded, so the loader rejects unknown keys.
+// Some setup fields (sdk, topology, http_endpoint) are only decoded, so
+// the loader rejects unknown keys; no rig reads them.
 #[allow(dead_code)]
 pub(crate) mod scenario;
 pub(crate) mod step;
 #[cfg(test)]
 mod toxiproxy;
 
+#[cfg(test)]
+mod failover_tests;
 #[cfg(test)]
 mod probe_tests;
 #[cfg(test)]

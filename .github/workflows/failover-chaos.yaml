@@ -1,0 +1,175 @@
+name: Failover Chaos
+
+# Runs the failover + canonical-ordering chaos rigs (toxiproxy + the
+# scenarios-failover/ and scenarios-ordering/ corpus from
+# integration-test-data/chaos) against sdk-rust, copied from sdk-go's
+# failover-chaos.yaml. A required PR check ("Failover + Ordering Chaos"),
+# and nightly on main.
+#
+# Unlike chaos.yaml, the Rust tests (src/chaos/failover.rs) spawn their own
+# fixture-mode api-delivery upstream(s): one behind the primary+secondary
+# proxies for failover, two at divergent Meta.generations for ordering. So
+# scripts/run-failover-chaos.sh only builds api-delivery and boots toxiproxy.
+# Wall clock about 3 min plus the builds.
+#
+# Scenarios: f01-f05 (failover) and o01-o05 (ordering). Nothing is skipped.
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_call:
+    secrets:
+      # Required: release.yaml gates the publish on this job, so a caller
+      # that forgets `secrets:` must fail, never skip to green.
+      QUONFIG_REPO_TOKEN:
+        required: true
+      # Read only by the Slack step, which never runs under workflow_call;
+      # declared so the secrets context type-checks.
+      SLACK_CI_WEBHOOK:
+        required: false
+  workflow_dispatch:
+  schedule:
+    # Nightly on main, so the suite keeps running between SDK pushes while
+    # api-delivery moves. sdk-go runs at 06:10 and the backend SDKs are
+    # staggered 15 min apart; sdk-rust takes the next slot.
+    - cron: '40 7 * * *'
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  failover-chaos:
+    name: Failover + Ordering Chaos
+    runs-on: ubuntu-latest
+    # The suite is a few minutes; 30 absorbs the builds and the docker pull.
+    # Scenarios end on their own wall_clock_seconds, so this only catches a
+    # hang.
+    timeout-minutes: 30
+    # The `secrets` context cannot be read in step `if:` conditions, so the
+    # token's presence is a job-level env var. Dependabot runs have no access
+    # to repo Actions secrets: for them the harness steps are skipped (and
+    # the Test jobs still gate the PR).
+    env:
+      HAS_REPO_TOKEN: ${{ secrets.QUONFIG_REPO_TOKEN != '' }}
+    steps:
+      - name: Checkout sdk-rust
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          path: sdk-rust
+
+      - name: Checkout integration-test-data
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: quonfig/integration-test-data
+          path: integration-test-data
+          # Same tag as test.yaml and chaos.yaml (scripts/check-itd-refs.sh).
+          ref: v2026.12.14
+
+      - name: Checkout api-delivery
+        # api-delivery is private; GITHUB_TOKEN cannot read it, so the repo
+        # secret QUONFIG_REPO_TOKEN (read access to quonfig/api-delivery)
+        # does. The rigs build api-delivery from source to spawn their
+        # fixture upstreams.
+        if: env.HAS_REPO_TOKEN == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: quonfig/api-delivery
+          path: api-delivery
+          ref: main
+          token: ${{ secrets.QUONFIG_REPO_TOKEN }}
+
+      - name: Record api-delivery SHA
+        # api-delivery deliberately tracks main (sdk-go Decision 8, qfg-goi1):
+        # the chaos runs exist to catch api-delivery drift, so a red run names
+        # the exact server build.
+        if: env.HAS_REPO_TOKEN == 'true'
+        run: |
+          sha="$(git -C api-delivery rev-parse HEAD)"
+          echo "api-delivery @main resolved to ${sha}"
+          {
+            echo "### Failover chaos inputs"
+            echo ""
+            echo "- api-delivery: \`main\` @ \`${sha}\`"
+            echo "- integration-test-data: \`$(git -C integration-test-data describe --tags --always)\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - if: env.HAS_REPO_TOKEN == 'true'
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
+        with:
+          go-version: '1.26'
+          cache-dependency-path: api-delivery/go.sum
+
+      - name: Install Rust stable
+        if: env.HAS_REPO_TOKEN == 'true'
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31  # master 2026-12-10
+        with:
+          toolchain: stable
+
+      - name: Verify docker compose available
+        if: env.HAS_REPO_TOKEN == 'true'
+        run: docker compose version
+
+      - name: Skipped (no api-delivery access token)
+        # Only Dependabot runs may skip. Any other run without the token (a
+        # caller that passed an empty secret, a misconfigured repo) fails, so
+        # a missing token can never turn this required check green.
+        if: env.HAS_REPO_TOKEN != 'true'
+        env:
+          ACTOR: ${{ github.actor }}
+        run: |
+          if [ "$ACTOR" != "dependabot[bot]" ]; then
+            echo "::error::QUONFIG_REPO_TOKEN is not available to this run (actor ${ACTOR}); the failover chaos harness cannot run"
+            exit 1
+          fi
+          echo "QUONFIG_REPO_TOKEN is not available to this Dependabot run." \
+               "Skipping the failover chaos harness; the Test jobs still gate this PR."
+
+      - name: Run failover + ordering chaos rigs
+        if: env.HAS_REPO_TOKEN == 'true'
+        working-directory: sdk-rust
+        env:
+          # Bound each rig so a stuck scenario fails inside the job and the
+          # log upload still runs. The script applies this once per rig, one
+          # after the other (plus --kill-after=1m), so two rigs at 9m each
+          # plus the builds and the toxiproxy pull fit timeout-minutes: 30.
+          # Each rig takes about 90s when healthy.
+          CHAOS_TIMEOUT: 8m
+        run: ./scripts/run-failover-chaos.sh
+
+      - name: Upload chaos logs on failure
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: failover-chaos-logs-${{ github.run_id }}
+          path: sdk-rust/chaos-*.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Post failure to Slack
+        # The nightly run posts to #incoming-webhook (org secret
+        # SLACK_CI_WEBHOOK) only when it is not green; a hand-dispatched run
+        # always posts. PR, push and workflow_call runs never post.
+        if: always() && github.workflow == 'Failover Chaos' && ((github.event_name == 'schedule' && job.status != 'success') || github.event_name == 'workflow_dispatch')
+        env:
+          SLACK_WEBHOOK: ${{ secrets.SLACK_CI_WEBHOOK }}
+          STATUS: ${{ job.status }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          SUITE: failover + ordering chaos
+        run: |
+          if [ -z "$SLACK_WEBHOOK" ]; then
+            echo "::error::SLACK_CI_WEBHOOK is not available to this run"
+            exit 1
+          fi
+          case "$STATUS" in
+            success) icon=":white_check_mark:" ;;
+            cancelled) icon=":heavy_minus_sign:" ;;
+            *) icon=":rotating_light:" ;;
+          esac
+          text="${icon} *${GITHUB_REPOSITORY}* ${SUITE} (${GITHUB_EVENT_NAME}): *${STATUS}* <${RUN_URL}|view run>"
+          jq -n --arg text "$text" '{text: $text}' |
+            curl -sSf -X POST -H 'Content-type: application/json' --data @- "$SLACK_WEBHOOK"

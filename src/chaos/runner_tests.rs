@@ -107,7 +107,7 @@ fn scenario_selection() {
 
 // --- inject translation (Go applyInject / clearInject) ----------------------
 
-fn inj(f: impl FnOnce(&mut Inject)) -> Inject {
+pub(super) fn inj(f: impl FnOnce(&mut Inject)) -> Inject {
     let mut i = Inject {
         name: "x".to_owned(),
         ..Inject::default()
@@ -116,7 +116,7 @@ fn inj(f: impl FnOnce(&mut Inject)) -> Inject {
     i
 }
 
-fn add(proxy: &str, kind: &str, attrs: Value) -> ToxOp {
+pub(super) fn add(proxy: &str, kind: &str, attrs: Value) -> ToxOp {
     ToxOp::AddToxic {
         proxy: proxy.to_owned(),
         name: "x".to_owned(),
@@ -142,7 +142,7 @@ fn down_state(proxies: &[&str]) -> InjectionState {
     }
 }
 
-fn set(proxy: &str, enabled: bool) -> ToxOp {
+pub(super) fn set(proxy: &str, enabled: bool) -> ToxOp {
     ToxOp::SetEnabled {
         proxy: proxy.to_owned(),
         enabled,
@@ -251,11 +251,13 @@ fn inject_the_rig_cannot_apply_is_an_error() {
 
 // --- toxiproxy admin client against a stub admin API ------------------------
 
-type Seen = Arc<Mutex<Vec<(String, Value)>>>;
+pub(super) type Seen = Arc<Mutex<Vec<(String, Value)>>>;
 
 /// A stub admin API that records every request line and JSON body and
 /// answers with `reply(line)`.
-fn admin(reply: impl Fn(&str) -> StubReply + Send + Sync + 'static) -> (HttpStub, Seen, Toxiproxy) {
+pub(super) fn admin(
+    reply: impl Fn(&str) -> StubReply + Send + Sync + 'static,
+) -> (HttpStub, Seen, Toxiproxy) {
     let seen: Seen = Arc::default();
     let s = Arc::clone(&seen);
     let srv = HttpStub::start(move |r| {
@@ -398,7 +400,7 @@ fn process_event(at_ms: u64, count: u32, interval_ms: u64) -> Event {
 }
 
 /// The `(line, body)` pairs the stub saw, without the HTTP version.
-fn sent(seen: &Seen) -> Vec<(String, Value)> {
+pub(super) fn sent(seen: &Seen) -> Vec<(String, Value)> {
     crate::sync::lock(seen)
         .iter()
         .map(|(l, b)| {
