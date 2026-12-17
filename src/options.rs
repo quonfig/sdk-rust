@@ -106,9 +106,77 @@ impl ResolvedFrom {
     }
 }
 
+/// The client's connection to the delivery service, as
+/// [`crate::Client::connection_state`] reports it (Go `ConnectionState`;
+/// the values are the cross-SDK contract's).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ConnectionState {
+    /// Before the stream first connects, and for a client with no stream
+    /// (a datadir client, or one built with `sse(false)`).
+    Initializing,
+    /// The config stream is live: it delivered a valid frame.
+    Connected,
+    /// The stream dropped and is between reconnect attempts.
+    Disconnected,
+    /// The stream is down and the fallback poller keeps config fresh.
+    FallingBack,
+}
+
+impl ConnectionState {
+    /// `initializing`, `connected`, `disconnected` or `falling_back`, as
+    /// every Quonfig SDK reports it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Initializing => "initializing",
+            Self::Connected => "connected",
+            Self::Disconnected => "disconnected",
+            Self::FallingBack => "falling_back",
+        }
+    }
+
+    pub(crate) fn to_u8(self) -> u8 {
+        match self {
+            Self::Initializing => 0,
+            Self::Connected => 1,
+            Self::Disconnected => 2,
+            Self::FallingBack => 3,
+        }
+    }
+
+    pub(crate) fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Connected,
+            2 => Self::Disconnected,
+            3 => Self::FallingBack,
+            _ => Self::Initializing,
+        }
+    }
+}
+
+impl std::fmt::Display for ConnectionState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connection_state_strings_and_round_trip() {
+        for (s, want) in [
+            (ConnectionState::Initializing, "initializing"),
+            (ConnectionState::Connected, "connected"),
+            (ConnectionState::Disconnected, "disconnected"),
+            (ConnectionState::FallingBack, "falling_back"),
+        ] {
+            assert_eq!(s.as_str(), want);
+            assert_eq!(s.to_string(), want);
+            assert_eq!(ConnectionState::from_u8(s.to_u8()), s);
+        }
+    }
 
     #[test]
     #[allow(deprecated)]

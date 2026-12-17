@@ -21,12 +21,24 @@ pub enum WaitKind {
     SupervisorRestart,
 }
 
+/// Maps a requested wait to the one actually slept (Go `testWaitHook`).
+#[cfg(any(test, feature = "test-hooks"))]
+pub(crate) type WaitMap = std::sync::Arc<dyn Fn(WaitKind, Duration) -> Duration + Send + Sync>;
+
 /// Records requested waits when the `test-hooks` feature installs a
-/// recorder; otherwise does nothing.
-#[derive(Clone, Debug, Default)]
+/// recorder, and lets tests shorten them; otherwise does nothing.
+#[derive(Clone, Default)]
 pub(crate) struct WaitHook {
     #[cfg(feature = "test-hooks")]
     recorder: Option<crate::test_hooks::WaitRecorder>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    map: Option<WaitMap>,
+}
+
+impl std::fmt::Debug for WaitHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WaitHook").finish_non_exhaustive()
+    }
 }
 
 impl WaitHook {
@@ -34,22 +46,37 @@ impl WaitHook {
     pub(crate) fn with_recorder(recorder: crate::test_hooks::WaitRecorder) -> Self {
         Self {
             recorder: Some(recorder),
+            map: None,
         }
     }
 
-    /// Notes that the SDK is about to wait `d` for `kind`.
-    pub(crate) fn record(&self, kind: WaitKind, d: Duration) {
+    /// A hook that sleeps `map(kind, requested)` instead of the requested
+    /// wait, after recording the request.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[must_use]
+    pub(crate) fn mapped(mut self, map: WaitMap) -> Self {
+        self.map = Some(map);
+        self
+    }
+
+    /// Notes that the SDK is about to wait `d` for `kind`, and returns how
+    /// long to actually wait.
+    pub(crate) fn record(&self, kind: WaitKind, d: Duration) -> Duration {
         #[cfg(feature = "test-hooks")]
         if let Some(r) = &self.recorder {
             r.push(kind, d);
         }
-        #[cfg(not(feature = "test-hooks"))]
-        let _ = (kind, d);
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(m) = &self.map {
+            return m(kind, d);
+        }
+        let _ = kind;
+        d
     }
 
     /// Records the wait, then sleeps on the SDK runtime's clock.
     pub(crate) async fn sleep(&self, kind: WaitKind, d: Duration) {
-        self.record(kind, d);
+        let d = self.record(kind, d);
         tokio::time::sleep(d).await;
     }
 }

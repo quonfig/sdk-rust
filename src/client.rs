@@ -13,7 +13,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime};
@@ -25,10 +25,11 @@ use crate::config::{ConfigEnvelope, effective_send_to_client_sdk};
 use crate::context::Contexts;
 use crate::delivery::Transport;
 use crate::delivery::cycle::fetch_cycle;
+use crate::delivery::sse::{SseHandle, SseMetrics};
 use crate::env::BootstrapEnv;
 use crate::error::{BuildError, FetchError, WaitError};
 use crate::eval::Compiled;
-use crate::options::{OnInitFailure, ResolvedFrom};
+use crate::options::{ConnectionState, OnInitFailure, ResolvedFrom};
 use crate::qf1::Reader;
 use crate::ready::{ReadyLatch, Wake};
 use crate::resolve::{EnvLookup, process_env_lookup};
@@ -123,6 +124,16 @@ pub(crate) struct Shared {
     pub(crate) callbacks: Option<Callbacks>,
     /// The getters' side of telemetry, when telemetry is on.
     pub(crate) telemetry: Option<Arc<Recorder>>,
+    /// [`ConnectionState`], as its `to_u8` code. The SSE worker's edges set
+    /// it (Go: the supervisor's state).
+    connection_state: AtomicU8,
+    /// The stream connected to a leg other than the primary. SSE is pinned
+    /// to the primary, so this stays false (Go `sseStreamIndex > 0`).
+    sse_on_secondary: AtomicBool,
+    /// The running SSE worker, once init started it.
+    sse: Mutex<Option<SseHandle>>,
+    /// Layer 1 counters; they outlive one worker.
+    pub(crate) sse_metrics: Arc<SseMetrics>,
 }
 
 impl Shared {
@@ -140,6 +151,62 @@ impl Shared {
             hash_property_warned: Mutex::new(HashSet::new()),
             callbacks: None,
             telemetry: None,
+            connection_state: AtomicU8::new(ConnectionState::Initializing.to_u8()),
+            sse_on_secondary: AtomicBool::new(false),
+            sse: Mutex::new(None),
+            sse_metrics: Arc::default(),
+        }
+    }
+
+    /// The SSE install path (Go `handleSSEEnvelope`): through the guard,
+    /// with no HTTP leg. A guard no-op still proves the stream live, so it
+    /// stamps liveness; only a strictly older message counts as
+    /// `guardRejected` (api-delivery resends the current envelope on every
+    /// connect).
+    pub(crate) fn install_sse(&self, envelope: ConfigEnvelope) {
+        match self.install_guarded(envelope, None) {
+            InstallOutcome::Installed => self.deliver_config_updates(false),
+            InstallOutcome::NotInstalled { strictly_older } => {
+                if strictly_older {
+                    if let Some(t) = &self.telemetry {
+                        t.failover.guard_rejected();
+                    }
+                }
+                self.record_successful_refresh();
+            }
+        }
+    }
+
+    /// The SDK's own bookkeeping for an SSE edge, run inline on the worker
+    /// (Go `internalStateChange` + `handleSSEStateChange`).
+    pub(crate) fn sse_state_changed(&self, connected: bool) {
+        let state = if connected {
+            ConnectionState::Connected
+        } else {
+            ConnectionState::Disconnected
+        };
+        self.connection_state
+            .store(state.to_u8(), Ordering::Release);
+    }
+
+    /// Starts the SSE worker on the current runtime, unless the client is
+    /// closed. Checked under the slot's lock, which close takes after
+    /// marking the client closed, so a worker is never left running.
+    pub(crate) fn start_sse(&self, cfg: crate::delivery::sse::SseConfig) {
+        let mut slot = lock(&self.sse);
+        if self.ready_latch.is_closed() {
+            return;
+        }
+        *slot = Some(crate::delivery::sse::start(
+            cfg,
+            &tokio::runtime::Handle::current(),
+        ));
+    }
+
+    /// Stops the SSE worker, if one runs.
+    fn stop_sse(&self) {
+        if let Some(h) = lock(&self.sse).take() {
+            h.stop();
         }
     }
 
@@ -411,6 +478,7 @@ impl Handle {
         let first = !self.closed.swap(true, Ordering::AcqRel);
         if first {
             self.shared.ready_latch.close();
+            self.shared.stop_sse();
             if let Some(cb) = &self.shared.callbacks {
                 cb.stop();
             }
@@ -439,6 +507,7 @@ impl Handle {
 impl Drop for Handle {
     fn drop(&mut self) {
         self.shared.ready_latch.close();
+        self.shared.stop_sse();
         // Signal only: the callback thread exits once its queue drains.
         if let Some(cb) = &self.shared.callbacks {
             cb.stop();
@@ -624,6 +693,26 @@ impl Client {
         lock(&self.shared().install).last_refresh
     }
 
+    /// The client's connection to the delivery service (Go
+    /// `ConnectionState`): [`ConnectionState::Initializing`] until the
+    /// config stream first connects, and for a client with no stream (a
+    /// datadir client, or `sse(false)`); then
+    /// [`ConnectionState::Connected`] while the stream is live and
+    /// [`ConnectionState::Disconnected`] between reconnects. A stream
+    /// counts as connected at its first valid event, not at its response
+    /// headers.
+    pub fn connection_state(&self) -> ConnectionState {
+        ConnectionState::from_u8(self.shared().connection_state.load(Ordering::Acquire))
+    }
+
+    /// Whether the config stream ever connected to a leg other than the
+    /// primary. Always false: the stream is pinned to the primary and
+    /// failover is an HTTP-only property. It exists so monitoring and the
+    /// chaos suite can assert that (Go `SSEFailedOverToSecondary`).
+    pub fn sse_failed_over_to_secondary(&self) -> bool {
+        self.shared().sse_on_secondary.load(Ordering::Acquire)
+    }
+
     /// Which delivery leg served the config the client holds; `None`
     /// before the first HTTP install and for a datadir client (Go
     /// `ResolvedFrom`).
@@ -654,6 +743,7 @@ impl Client {
         let first = !h.closed.swap(true, Ordering::AcqRel);
         if first {
             h.shared.ready_latch.close();
+            h.shared.stop_sse();
             if let Some(cb) = &h.shared.callbacks {
                 cb.stop();
             }
@@ -760,6 +850,7 @@ pub struct ClientBuilder {
     on_init_failure: OnInitFailure,
     hedge_delay: Option<Duration>,
     hedge_abort: Option<Duration>,
+    sse: Option<bool>,
     #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) delivery_hooks: DeliveryTestHooks,
 }
@@ -773,6 +864,12 @@ const DEFAULT_INIT_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) struct DeliveryTestHooks {
     pub(crate) log: Option<crate::telemetry::transport::LogSink>,
     pub(crate) cadence: Option<crate::delivery::init::Cadence>,
+    /// Used verbatim, plus the SSE path, instead of `stream.<host>` (Go
+    /// `testStreamURLOverride`): a local server has no `stream.` name.
+    pub(crate) stream_url: Option<String>,
+    pub(crate) wait: crate::wait::WaitHook,
+    pub(crate) sse_read_timeout: Option<Duration>,
+    pub(crate) sse_observer: Option<crate::delivery::sse::StateSink>,
 }
 
 /// The telemetry setters' values; `None` means the default.
@@ -1166,6 +1263,16 @@ impl ClientBuilder {
         self
     }
 
+    /// Whether to keep a streaming (SSE) connection to the delivery service
+    /// for live config updates. Default true. The stream starts once the
+    /// first config is installed (or `OnInitFailure::Continue` returned an
+    /// empty client), connects to `stream.` plus the primary API host, and
+    /// reconnects with backoff (500ms doubling to 30s) whenever it drops.
+    pub fn sse(mut self, enabled: bool) -> Self {
+        self.sse = Some(enabled);
+        self
+    }
+
     /// Delivery test seams. Not covered by semver.
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
@@ -1357,6 +1464,7 @@ impl ClientBuilder {
         }
 
         let mut init = None;
+        let mut sse = None;
         if let (true, Some(t), Some(key)) = (delivery, tasks.as_mut(), sdk_key.as_deref()) {
             // In delivery mode the SDK key picks the environment.
             if let Some(e) = &environment {
@@ -1407,9 +1515,22 @@ impl ClientBuilder {
                     mode: self.on_init_failure.mode(),
                     timeout,
                     cadence,
-                    log: delivery_log,
+                    log: delivery_log.clone(),
+                    background: crate::delivery::init::Background::default(),
                 },
             ));
+            if self.sse.unwrap_or(true) {
+                #[allow(unused_mut)]
+                let mut url = crate::delivery::sse::stream_url_for(&api_urls[0]);
+                #[cfg(any(test, feature = "test-hooks"))]
+                if let Some(u) = &self.delivery_hooks.stream_url {
+                    url = crate::delivery::sse::stream_url_override(u);
+                }
+                let http = crate::http::sse_client().map_err(|e| {
+                    BuildError::Config(format!("could not build the SSE HTTP client: {e}"))
+                })?;
+                sse = Some((url, key.to_owned(), http, delivery_log));
+            }
         }
 
         let mut callback_thread = None;
@@ -1434,8 +1555,31 @@ impl ClientBuilder {
             client.shared().deliver_config_updates(true);
             return Ok(Started::Ready(client));
         }
-        let (transport, cfg) = init.expect("delivery mode has a transport");
+        let (transport, mut cfg) = init.expect("delivery mode has a transport");
         let shared = Arc::clone(&client.handle.shared);
+        if let Some((url, key, http, log)) = sse {
+            let (sh, sh2) = (Arc::clone(&shared), Arc::clone(&shared));
+            let mut sc = crate::delivery::sse::SseConfig::new(
+                url,
+                key,
+                http,
+                Arc::new(move |env| sh.install_sse(env)),
+            );
+            sc.on_state = Some(Arc::new(move |v| sh2.sse_state_changed(v)));
+            sc.log = log;
+            sc.metrics = Arc::clone(&shared.sse_metrics);
+            #[cfg(any(test, feature = "test-hooks"))]
+            {
+                let h = &self.delivery_hooks;
+                sc.wait = h.wait.clone();
+                if let Some(d) = h.sse_read_timeout {
+                    sc.read_timeout = d;
+                }
+                sc.observer.clone_from(&h.sse_observer);
+            }
+            let sh = Arc::clone(&shared);
+            cfg.background = crate::delivery::init::Background::new(move || sh.start_sse(sc));
+        }
         if let Some(t) = &client.handle.tasks {
             t.rt.spawn(crate::delivery::init::run(shared, transport, cfg));
         }

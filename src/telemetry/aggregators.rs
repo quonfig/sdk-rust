@@ -471,6 +471,19 @@ impl Failover {
         });
     }
 
+    /// The open window's counts without taking them: (hedgeFired,
+    /// guardRejected, resolvedFromPrimary, resolvedFromSecondary).
+    #[cfg(test)]
+    pub(crate) fn peek(&self) -> (i64, i64, i64, i64) {
+        let c = crate::sync::lock(&self.counts);
+        (
+            c.hedge_fired,
+            c.guard_rejected,
+            c.resolved_from_primary,
+            c.resolved_from_secondary,
+        )
+    }
+
     pub(crate) fn take(&self) -> Option<Event> {
         let c = std::mem::take(&mut *crate::sync::lock(&self.counts));
         if c.hedge_fired == 0

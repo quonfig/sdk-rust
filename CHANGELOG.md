@@ -60,4 +60,15 @@ follows [Semantic Versioning](https://semver.org/).
   `Client::refresh`, `wait_for_ready` / `wait_for_ready_async`,
   `last_successful_refresh` and `resolved_from`. Init log lines are sdk-go's.
   Errors and logs never carry URL userinfo, the SDK key or a response body.
-  Streaming (SSE) and the fallback poller come later.
+  The fallback poller comes later.
+- Live updates over SSE: once the first config is installed (or `Continue`
+  returned an empty client) the client keeps a stream open to `stream.` plus
+  the primary host, HTTP/1.1 only (ALPN `http/1.1`), and installs each event
+  through the generation guard. A connection counts as connected at its first
+  valid frame (a keepalive or an envelope), never at its headers; one that ends
+  before a frame backs off (500ms doubling to 30s, sleeps in `[d/2, d]`), as
+  does an event over 4 MiB (one WARN per episode). A 90s header timeout and a
+  90s idle watchdog drop a dead stream. `ClientBuilder::sse(bool)` (default on),
+  `Client::connection_state` (`ConnectionState`) and
+  `Client::sse_failed_over_to_secondary` (always false: the stream stays on the
+  primary).

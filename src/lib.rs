@@ -3,10 +3,10 @@
 //! This crate is under construction. So far a [`Client`] can load a local
 //! workspace (datadir mode) or fetch config from the delivery service
 //! (hedged primary + secondary fetch, init failure policy, manual
-//! `refresh()`), evaluate it through the typed getters, decrypting qf1
-//! secrets on read, and send telemetry when given an SDK key. Streaming
-//! (SSE) and the fallback poller come in later milestones of the Quonfig
-//! project plan `plans/2026-12-15-sdk-rust.md`.
+//! `refresh()`, and live updates over an SSE stream), evaluate it through
+//! the typed getters, decrypting qf1 secrets on read, and send telemetry
+//! when given an SDK key. The fallback poller comes in a later milestone of
+//! the Quonfig project plan `plans/2026-12-15-sdk-rust.md`.
 
 // Internal building blocks for the client. Some are wired up by later
 // milestones, so they have no caller yet outside their own tests.
@@ -60,7 +60,7 @@ pub use details::{
     ErrorCode, EvalError, EvaluationDetails, LogLevel, ParseLogLevelError, Reason, Value, ValueType,
 };
 pub use error::{BuildError, FetchError, InitError, InitErrorReason, WaitError};
-pub use options::{OnInitFailure, ResolvedFrom};
+pub use options::{ConnectionState, OnInitFailure, ResolvedFrom};
 pub use qf1::Qf1ErrorClass;
 pub use telemetry::ContextTelemetryMode;
 

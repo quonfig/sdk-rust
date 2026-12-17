@@ -35,6 +35,27 @@ pub(crate) fn telemetry_client(connect_timeout: Duration) -> Result<reqwest::Cli
         .map_err(|e| e.to_string())
 }
 
+/// The rustls config of the SSE client: ALPN offers only `http/1.1`. An
+/// h2-preferring edge (Fly's) would otherwise pick h2 and every connect
+/// would fail (qfg-hpqj), and an h2 stream can stall without a visible
+/// error (sdk-go `sse_client.go`).
+pub(crate) fn sse_tls_config() -> Result<rustls::ClientConfig, String> {
+    let mut c = tls_config()?;
+    c.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(c)
+}
+
+/// The SSE client: HTTP/1.1 only. The header timeout and the idle watchdog
+/// run on the SDK runtime's clock, so no client-level timeout is set.
+pub(crate) fn sse_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .tls_backend_preconfigured(sse_tls_config()?)
+        .http1_only()
+        .pool_max_idle_per_host(0)
+        .build()
+        .map_err(|e| e.to_string())
+}
+
 /// The config-fetch client. Every leg is bounded by the hedge abort on the
 /// SDK runtime's clock, so no client-level timeout is set.
 pub(crate) fn config_client() -> Result<reqwest::Client, String> {
