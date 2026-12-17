@@ -25,6 +25,13 @@ name = "itd"
 path = "tests/itd.rs"
 harness = false
 
+# The ITD benchmark runner (plan section 8, "Bench"). `cargo bench` runs it
+# in full; `cargo test --bench itd` runs its quick self-check.
+[[bench]]
+name = "itd"
+path = "benches/itd.rs"
+harness = false
+
 [lints.rust]
 unsafe_code = "deny"
 
