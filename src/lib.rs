@@ -12,6 +12,8 @@
 // milestones, so they have no caller yet outside their own tests.
 mod bound;
 mod callbacks;
+#[cfg(all(test, feature = "test-hooks"))]
+mod chaos;
 mod client;
 #[allow(dead_code)]
 mod config;

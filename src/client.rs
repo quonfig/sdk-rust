@@ -373,6 +373,20 @@ impl Shared {
         }
     }
 
+    /// Installs `sup` as the client's supervisor (chaos probe tests).
+    #[cfg(all(test, feature = "test-hooks"))]
+    pub(crate) fn set_supervisor(&self, sup: Supervisor) {
+        *lock(&self.supervisor) = Some(sup);
+    }
+
+    /// Runs `f` on the client's supervisor, if any (chaos probe tests).
+    #[cfg(all(test, feature = "test-hooks"))]
+    pub(crate) fn with_supervisor(&self, f: impl FnOnce(&Supervisor)) {
+        if let Some(s) = lock(&self.supervisor).as_ref() {
+            f(s);
+        }
+    }
+
     /// `worker_restart_total{layer}` of the supervisor (layer 2).
     #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn supervisor_restarts(&self, layer: u8) -> u64 {
@@ -1044,6 +1058,22 @@ impl Client {
     /// `FallbackPollerActive`).
     pub fn fallback_poller_active(&self) -> bool {
         self.shared().fallback_poller_active()
+    }
+
+    /// Whether the client's SDK threads are still running (the chaos
+    /// `processStillAlive()` probe).
+    #[cfg(all(test, feature = "test-hooks"))]
+    pub(crate) fn sdk_threads_alive(&self) -> bool {
+        let h = &self.handle;
+        let runtime = h.tasks.as_ref().is_none_or(|t| {
+            lock(&t.runtime)
+                .as_ref()
+                .is_some_and(crate::runtime::SdkRuntime::thread_alive)
+        });
+        let callbacks = lock(&h.callback_thread)
+            .as_ref()
+            .is_none_or(|t| !t.is_finished());
+        runtime && callbacks && !h.closed.load(Ordering::Acquire)
     }
 
     /// The installed snapshot, if any.
@@ -1827,7 +1857,7 @@ impl ClientBuilder {
 
         let mut callback_thread = None;
         if let Some(f) = self.on_config_update {
-            let (callbacks, thread) = Callbacks::start(f).map_err(|e| {
+            let (callbacks, thread) = Callbacks::start(f, delivery_log.clone()).map_err(|e| {
                 BuildError::Config(format!("could not start the callback thread: {e}"))
             })?;
             shared.callbacks = Some(callbacks);

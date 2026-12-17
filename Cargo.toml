@@ -47,6 +47,9 @@ zeroize = "1.8.2"
 
 [dev-dependencies]
 futures = { version = "0.3.31", default-features = false, features = ["std", "executor"] }
+# The chaos harness reads the ITD scenario YAML (same crate and version as
+# the conformance crate, plan section 4).
+serde_norway = "0.9.42"
 
 [lints.rust]
 unsafe_code = "forbid"
