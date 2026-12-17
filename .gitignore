@@ -1,3 +1,7 @@
 /target
 **/*.rs.bk
 .DS_Store
+
+# Chaos harness artifacts (scripts/run-chaos.sh)
+/.chaos-api-delivery
+/chaos-*.log
