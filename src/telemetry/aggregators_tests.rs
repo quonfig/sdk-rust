@@ -242,10 +242,9 @@ fn group_key_uses_key_then_tracking_id() {
 
 #[test]
 fn failover_event_only_when_a_counter_is_set() {
-    let mut f = Failover::default();
+    let f = Failover::default();
     assert!(f.take().is_none());
-    f.touch();
-    f.hedge_fired += 1;
+    f.hedge_fired();
     let w = wire(f.take());
     assert_eq!(w["failover"]["hedgeFired"], 1);
     assert_eq!(w["failover"]["resolvedFromLkg"], 0);

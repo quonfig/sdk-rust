@@ -181,6 +181,8 @@ pub(crate) struct Recorder {
     /// telemetry task.
     pub(crate) recorded: ArcSwap<HashMap<Fingerprint, Option<Instant>>>,
     example_now: Now,
+    /// The delivery paths' failover counters.
+    pub(crate) failover: aggregators::Failover,
 }
 
 impl std::fmt::Debug for Recorder {
@@ -208,6 +210,7 @@ impl Recorder {
                 seeds: Seeds::default(),
                 recorded: ArcSwap::from_pointee(HashMap::new()),
                 example_now: Arc::clone(&opts.example_now),
+                failover: aggregators::Failover::default(),
             },
             rx,
         )

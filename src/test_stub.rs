@@ -317,3 +317,177 @@ fn read_request(conn: &TcpStream) -> Option<StubRequest> {
         body,
     })
 }
+
+/// What an [`HttpStub`] answers one request with.
+#[derive(Clone, Debug, Default)]
+pub struct StubReply {
+    /// The status code (200 when built with [`StubReply::json`]).
+    pub status: u16,
+    /// Extra response headers.
+    pub headers: Vec<(String, String)>,
+    /// The body.
+    pub body: Vec<u8>,
+    /// How long to wait before answering.
+    pub delay: Duration,
+    /// Never answer: hold the request until the client gives up or the
+    /// stub is dropped.
+    pub hang: bool,
+}
+
+impl StubReply {
+    /// Answer `status` with an empty body.
+    pub fn status(status: u16) -> Self {
+        Self {
+            status,
+            ..Self::default()
+        }
+    }
+
+    /// Answer 200 with a JSON body.
+    pub fn json(body: impl Into<String>) -> Self {
+        Self {
+            status: 200,
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: body.into().into_bytes(),
+            ..Self::default()
+        }
+    }
+
+    /// Hold the request.
+    pub fn hang() -> Self {
+        Self {
+            hang: true,
+            ..Self::default()
+        }
+    }
+
+    /// Adds a header.
+    #[must_use]
+    pub fn header(mut self, name: &str, value: &str) -> Self {
+        self.headers.push((name.to_owned(), value.to_owned()));
+        self
+    }
+
+    /// Sets the body.
+    #[must_use]
+    pub fn body(mut self, body: impl Into<Vec<u8>>) -> Self {
+        self.body = body.into();
+        self
+    }
+
+    /// Answers after `d`.
+    #[must_use]
+    pub fn delayed(mut self, d: Duration) -> Self {
+        self.delay = d;
+        self
+    }
+}
+
+type Handler = dyn Fn(&StubRequest) -> StubReply + Send + Sync;
+
+struct HttpState {
+    handler: Box<Handler>,
+    requests: Mutex<Vec<StubRequest>>,
+    closing: std::sync::atomic::AtomicBool,
+}
+
+/// A local HTTP/1.1 server that answers every request through a handler,
+/// for the delivery tests (Go `httptest.NewServer`). Plain `std` sockets,
+/// one thread per connection; every response closes its connection.
+/// Dropping it stops answering and releases held requests.
+pub struct HttpStub {
+    url: String,
+    state: Arc<HttpState>,
+}
+
+impl std::fmt::Debug for HttpStub {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpStub").field("url", &self.url).finish()
+    }
+}
+
+impl HttpStub {
+    /// Starts a stub on a free local port.
+    ///
+    /// # Panics
+    ///
+    /// If it cannot bind a local port.
+    pub fn start(handler: impl Fn(&StubRequest) -> StubReply + Send + Sync + 'static) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind a local port");
+        let url = format!("http://{}", listener.local_addr().expect("local addr"));
+        let state = Arc::new(HttpState {
+            handler: Box::new(handler),
+            requests: Mutex::new(Vec::new()),
+            closing: std::sync::atomic::AtomicBool::new(false),
+        });
+        let st = Arc::clone(&state);
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                if st.closing.load(std::sync::atomic::Ordering::Acquire) {
+                    return;
+                }
+                let Ok(conn) = conn else { continue };
+                let st = Arc::clone(&st);
+                std::thread::spawn(move || serve_http(&conn, &st));
+            }
+        });
+        Self { url, state }
+    }
+
+    /// The base URL.
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// How many requests arrived.
+    pub fn hits(&self) -> usize {
+        lock(&self.state.requests).len()
+    }
+
+    /// Every request so far.
+    pub fn requests(&self) -> Vec<StubRequest> {
+        lock(&self.state.requests).clone()
+    }
+}
+
+impl Drop for HttpStub {
+    fn drop(&mut self) {
+        self.state
+            .closing
+            .store(true, std::sync::atomic::Ordering::Release);
+        let _ = TcpStream::connect(self.url.trim_start_matches("http://"));
+    }
+}
+
+fn serve_http(conn: &TcpStream, state: &HttpState) {
+    let Some(req) = read_request(conn) else {
+        return;
+    };
+    let reply = (state.handler)(&req);
+    lock(&state.requests).push(req);
+    let closing = || state.closing.load(std::sync::atomic::Ordering::Acquire);
+    if reply.hang {
+        while !closing() && !peer_closed(conn) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = conn.shutdown(Shutdown::Both);
+        return;
+    }
+    if !reply.delay.is_zero() {
+        std::thread::sleep(reply.delay);
+    }
+    let mut head = format!(
+        "HTTP/1.1 {} Stub\r\nContent-Length: {}\r\nConnection: close\r\n",
+        reply.status,
+        reply.body.len()
+    );
+    for (k, v) in &reply.headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
+    let mut w = conn;
+    let _ = w.write_all(head.as_bytes());
+    let _ = w.write_all(&reply.body);
+    let _ = w.flush();
+    let _ = conn.shutdown(Shutdown::Write);
+}

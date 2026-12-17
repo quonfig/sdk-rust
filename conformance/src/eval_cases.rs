@@ -270,8 +270,8 @@ pub fn with_case_env<R>(case: &Value, f: impl FnOnce() -> Result<R, String>) -> 
     f()
 }
 
-/// Client overrides that need the delivery transport (milestone 8): init
-/// failure policy, delivery URLs and stub upstreams.
+/// Client overrides that put the client in delivery mode (ITD
+/// `generators/src/shared/init-failure.ts`).
 const DELIVERY_OVERRIDES: &[&str] = &[
     "on_init_failure",
     "init_timeout_ms",
@@ -294,28 +294,30 @@ pub fn run_case(case: &Value) -> Result<(), String> {
     }
     let overrides = case["client_overrides"].as_object();
     if let Some(over) = overrides {
-        if let Some(k) = over
-            .keys()
-            .find(|k| DELIVERY_OVERRIDES.contains(&k.as_str()))
-        {
-            return Err(format!(
-                "client_override {k:?} needs delivery mode (milestone 8)"
-            ));
-        }
-        if let Some(k) = over
-            .keys()
-            .find(|k| !matches!(k.as_str(), "on_no_default" | "datadir" | "environment"))
-        {
+        if let Some(k) = over.keys().find(|k| {
+            !DELIVERY_OVERRIDES.contains(&k.as_str())
+                && !matches!(k.as_str(), "on_no_default" | "datadir" | "environment")
+        }) {
             return Err(format!("client_override {k:?} is not supported"));
         }
     }
-    if case.get("envelope").is_some() {
-        return Err("a delivery envelope needs delivery mode (milestone 8)".into());
-    }
+    let delivery = case.get("envelope").is_some()
+        || overrides.is_some_and(|o| o.keys().any(|k| DELIVERY_OVERRIDES.contains(&k.as_str())));
     if overrides.is_some_and(|o| o.contains_key("datadir")) {
         return run_datadir_case(case, function);
     }
-    if !matches!(function, "get" | "enabled" | "get_or_raise") {
+    // The delivery stubs must outlive the client's reads.
+    let mut stubs = Vec::new();
+    let delivery_client = if delivery {
+        let built = crate::delivery_cases::build(case, &mut stubs);
+        if function == "init" {
+            return crate::delivery_cases::check_init(case, built);
+        }
+        Some(built.map_err(|(e, _)| format!("build: {e}"))?.0)
+    } else {
+        None
+    };
+    if !matches!(function, "get" | "enabled" | "get_or_raise" | "get_details") {
         return Err(format!("function {function:?} is not supported yet"));
     }
 
@@ -327,15 +329,46 @@ pub fn run_case(case: &Value) -> Result<(), String> {
         .ok_or("case has no input.key or input.flag")?;
     let tiers = context_tiers(&case["contexts"])?;
     let owned;
-    let client = match tiers.global.clone() {
-        Some(g) => {
+    let client = match (&delivery_client, tiers.global.clone()) {
+        (Some(c), None) => c,
+        (Some(_), Some(_)) => return Err("a global context on a delivery case".into()),
+        (None, Some(g)) => {
             owned = datadir_client(Some(g))?;
             &owned
         }
-        None => shared_client()?,
+        (None, None) => shared_client()?,
     };
     let reader = Reader::new(client, &tiers);
     let expected = &case["expected"];
+
+    // ITD shared/details.ts: reason, error code and value of the details
+    // getter (Rust has one, for every type).
+    if function == "get_details" {
+        let d = reader.details(key);
+        let got_value = d.value().map_or(Value::Null, |v| {
+            serde_json::to_value(format!("{v:?}")).unwrap_or(Value::Null)
+        });
+        let mut problems = Vec::new();
+        if let Some(want) = expected["reason"].as_str() {
+            if d.reason().as_str() != want {
+                problems.push(format!("reason {}, want {want}", d.reason()));
+            }
+        }
+        if let Some(want) = expected["error_code"].as_str() {
+            let got = d.error_code().map(|c| c.as_str()).unwrap_or_default();
+            if got != want {
+                problems.push(format!("error_code {got:?}, want {want}"));
+            }
+        }
+        if expected.get("value").is_some_and(Value::is_null) && !got_value.is_null() {
+            problems.push(format!("value {got_value}, want null"));
+        }
+        return if problems.is_empty() {
+            Ok(())
+        } else {
+            Err(problems.join("; "))
+        };
+    }
 
     // ITD shared/repeat.ts: evaluate `repeat` times and compare the set of
     // values seen.

@@ -19,9 +19,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior};
 
-use super::aggregators::{
-    EvalMatch, EvalSummaries, Event, Examples, Failover, Payload, Shapes, redact,
-};
+use super::aggregators::{EvalMatch, EvalSummaries, Event, Examples, Payload, Shapes, redact};
 use super::fingerprint::Fingerprint;
 use super::transport::{Queue, StatusClass, classify};
 use super::{
@@ -103,7 +101,6 @@ pub(crate) struct Worker {
     summaries: Option<EvalSummaries>,
     shapes: Option<Shapes>,
     examples: Option<Examples>,
-    pub(crate) failover: Failover,
     queue: Queue,
     recorded: HashMap<Fingerprint, Option<std::time::Instant>>,
     recorded_dirty: bool,
@@ -159,7 +156,6 @@ impl Worker {
             summaries,
             shapes,
             examples,
-            failover: Failover::default(),
             queue,
             recorded: HashMap::new(),
             recorded_dirty: false,
@@ -355,7 +351,7 @@ impl Worker {
             self.summaries.as_mut().and_then(EvalSummaries::take),
             self.shapes.as_mut().and_then(Shapes::take),
             self.examples.as_mut().and_then(Examples::take),
-            self.failover.take(),
+            self.rec.failover.take(),
         ]
         .into_iter()
         .flatten()

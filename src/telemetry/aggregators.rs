@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, Instant};
 
 use md5::{Digest as _, Md5};
@@ -423,40 +424,67 @@ impl Examples {
 }
 
 /// Failover counters (Go `FailoverAggregator`). Sent only when one is
-/// non-zero. Recorded by the delivery paths from milestone 8.
-#[derive(Default)]
+/// non-zero. Recorded by the delivery paths from any thread; taken by the
+/// telemetry task at each flush.
+#[derive(Debug, Default)]
 pub(crate) struct Failover {
-    start: i64,
-    pub(crate) hedge_fired: i64,
-    pub(crate) guard_rejected: i64,
-    pub(crate) resolved_from_primary: i64,
-    pub(crate) resolved_from_secondary: i64,
+    start: AtomicI64,
+    hedge_fired: AtomicI64,
+    guard_rejected: AtomicI64,
+    resolved_from_primary: AtomicI64,
+    resolved_from_secondary: AtomicI64,
 }
 
 impl Failover {
-    #[allow(dead_code)] // the delivery paths record failover from milestone 8
-    pub(crate) fn touch(&mut self) {
-        if self.start == 0 {
-            self.start = now_millis();
-        }
+    fn touch(&self) {
+        let _ = self
+            .start
+            .compare_exchange(0, now_millis(), Ordering::AcqRel, Ordering::Acquire);
     }
 
-    pub(crate) fn take(&mut self) -> Option<Event> {
-        let f = std::mem::take(self);
-        if f.hedge_fired == 0
-            && f.guard_rejected == 0
-            && f.resolved_from_primary == 0
-            && f.resolved_from_secondary == 0
+    /// A fetch cycle fired more than one leg.
+    pub(crate) fn hedge_fired(&self) {
+        self.touch();
+        self.hedge_fired.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// A 200 was dropped as strictly older than the held generation.
+    pub(crate) fn guard_rejected(&self) {
+        self.touch();
+        self.guard_rejected.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// A config from leg `index` was installed.
+    pub(crate) fn resolved_from(&self, index: usize) {
+        self.touch();
+        if index == 0 {
+            &self.resolved_from_primary
+        } else {
+            &self.resolved_from_secondary
+        }
+        .fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn take(&self) -> Option<Event> {
+        let hedge_fired = self.hedge_fired.swap(0, Ordering::AcqRel);
+        let guard_rejected = self.guard_rejected.swap(0, Ordering::AcqRel);
+        let resolved_from_primary = self.resolved_from_primary.swap(0, Ordering::AcqRel);
+        let resolved_from_secondary = self.resolved_from_secondary.swap(0, Ordering::AcqRel);
+        let start = self.start.swap(0, Ordering::AcqRel);
+        if hedge_fired == 0
+            && guard_rejected == 0
+            && resolved_from_primary == 0
+            && resolved_from_secondary == 0
         {
             return None;
         }
         Some(Event::Failover(WireFailover {
-            start: f.start,
+            start,
             end: now_millis(),
-            hedge_fired: f.hedge_fired,
-            guard_rejected: f.guard_rejected,
-            resolved_from_primary: f.resolved_from_primary,
-            resolved_from_secondary: f.resolved_from_secondary,
+            hedge_fired,
+            guard_rejected,
+            resolved_from_primary,
+            resolved_from_secondary,
             resolved_from_lkg: 0,
         }))
     }

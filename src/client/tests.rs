@@ -250,10 +250,11 @@ fn config_errors_return_before_reading_the_tokens_file() {
         builder_with_env(&[("HOME", &home_str)])
             .quonfig_user_context(true)
             .sdk_key("sdk-key")
+            .api_urls(Vec::<String>::new())
             .build()
     });
     config_err(r);
-    assert!(lines.is_empty(), "delivery-mode error logged: {lines:?}");
+    assert!(lines.is_empty(), "delivery-mode config error logged: {lines:?}");
 }
 
 #[test]

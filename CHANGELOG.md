@@ -46,3 +46,18 @@ follows [Semantic Versioning](https://semver.org/).
   pinned by the hash of the output stream, and runs the conformance suite and
   the corpus again with serde_json's `arbitrary_precision` and `preserve_order`
   on.
+- Delivery mode over HTTP: with an SDK key and no datadir, `build()` fetches
+  config from `api_urls` (default `https://primary.<domain>` and
+  `https://secondary.<domain>`), hedged as sdk-go: the secondary fires when the
+  primary fails or is still pending after `config_fetch_hedge_delay` (2s), each
+  leg aborted after `config_fetch_hedge_abort` (6s), the primary never
+  cancelled. Installs pass the generation guard (newer only; an unversioned
+  payload only while no generation is held), and a dropped older or unversioned
+  200 does not keep its ETag. `init_timeout` (10s) and `on_init_failure`
+  (`Fail`, `Wait`, `Continue`) decide what happens without config;
+  `BuildError::Init(InitError)` carries the reason (`Timeout`, `Unavailable`,
+  `Unauthorized`), elapsed time and attempts. `build_async`,
+  `Client::refresh`, `wait_for_ready` / `wait_for_ready_async`,
+  `last_successful_refresh` and `resolved_from`. Init log lines are sdk-go's.
+  Errors and logs never carry URL userinfo, the SDK key or a response body.
+  Streaming (SSE) and the fallback poller come later.
