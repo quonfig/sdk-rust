@@ -5,11 +5,13 @@
 # scripts/bench.sh. Not a CI gate: wall-clock time on shared machines is too
 # noisy. Allocations are exact.
 #
-# The runner is conformance/benches/itd.rs. Besides the 40 ITD lines it
-# prints two lines for the non-ITD scenario many-contexts (a fresh context on
-# every read, so telemetry pays its full per-context cost).
+# The runner is conformance/benches/itd.rs. out-file gets exactly the 40 ITD
+# lines. The two lines for the non-ITD scenario many-contexts (a fresh
+# context on every read, so telemetry pays its full per-context cost) go to
+# extra-out-file, or to stderr prefixed "extra: " when it is not given, so
+# the ITD file never carries a scenario other SDKs do not have.
 #
-# Usage: scripts/bench.sh [out-file]          (default: stdout)
+# Usage: scripts/bench.sh [out-file] [extra-out-file]   (default: stdout, stderr)
 #   QUONFIG_ITD_DIR=<path>     integration-test-data checkout to read
 #                              (default: ../integration-test-data)
 #   QUONFIG_BENCH_ONLY=<id>    run one scenario (flag-static, flag-targeted,
@@ -25,6 +27,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 out="${1:-}"
+extra="${2:-}"
 tmp="$(mktemp)"
 trap 'rm -f "$tmp"' EXIT
 
@@ -45,6 +48,7 @@ esac
 runtime="$(rustc --version | cut -d' ' -f1-2)"
 
 QUONFIG_BENCH_OUT="$tmp" \
+QUONFIG_BENCH_EXTRA_OUT="$extra" \
 QUONFIG_BENCH_SDK_VERSION="$version" \
 QUONFIG_BENCH_CPU="$cpu" \
 QUONFIG_BENCH_RUNTIME="$runtime" \

@@ -39,6 +39,9 @@ jobs:
     env:
       HAS_SLACK_WEBHOOK: ${{ secrets.SLACK_CI_WEBHOOK != '' }}
       BENCH_OUT: bench-results.jsonl
+      # The non-ITD many-contexts lines, kept out of BENCH_OUT so that file
+      # is exactly the 40 ITD lines.
+      BENCH_EXTRA_OUT: bench-extra.jsonl
       CARGO_TERM_COLOR: always
     steps:
       - name: Checkout sdk-rust
@@ -66,14 +69,16 @@ jobs:
       - name: Run benchmark
         working-directory: sdk-rust
         # The output path is relative to the sdk-rust checkout.
-        run: ./scripts/bench.sh "$BENCH_OUT"
+        run: ./scripts/bench.sh "$BENCH_OUT" "$BENCH_EXTRA_OUT"
 
       - name: Upload results
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: bench-sdk-rust-${{ github.run_id }}
-          path: sdk-rust/${{ env.BENCH_OUT }}
+          path: |
+            sdk-rust/${{ env.BENCH_OUT }}
+            sdk-rust/${{ env.BENCH_EXTRA_OUT }}
           if-no-files-found: warn
           retention-days: 90
 
@@ -86,10 +91,18 @@ jobs:
             exit 0
           fi
           {
-            head -n1 "$BENCH_OUT" | jq -r '"### sdk-rust benchmark: \(.sdk_version), \(.runtime), \(.cpu)\n\nWall-clock ns/op on a shared runner is for trend only; allocation counts are exact. Scenario many-contexts is not in ITD.\n"'
+            head -n1 "$BENCH_OUT" | jq -r '"### sdk-rust benchmark: \(.sdk_version), \(.runtime), \(.cpu)\n\nWall-clock ns/op on a shared runner is for trend only; allocation counts are exact.\n"'
             echo "| scenario | case | telemetry | context | ns/op | allocs/op | B/op |"
             echo "|---|---|---|---|---:|---:|---:|"
             jq -r '"| \(.scenario) | \(.case) | \(.telemetry) | \(.context_mode) | \(.ns_per_op | round) | \(.allocs_per_op // "n/a") | \(.bytes_per_op // "n/a") |"' "$BENCH_OUT"
+            if [ -s "$BENCH_EXTRA_OUT" ]; then
+              echo
+              echo "Not in ITD (sdk-rust only, not comparable across SDKs):"
+              echo
+              echo "| scenario | case | telemetry | context | ns/op | allocs/op | B/op |"
+              echo "|---|---|---|---|---:|---:|---:|"
+              jq -r '"| \(.scenario) | \(.case) | \(.telemetry) | \(.context_mode) | \(.ns_per_op | round) | \(.allocs_per_op // "n/a") | \(.bytes_per_op // "n/a") |"' "$BENCH_EXTRA_OUT"
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Post result to Slack

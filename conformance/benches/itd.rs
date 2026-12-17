@@ -29,13 +29,19 @@
 //! context no earlier operation used (`user.key` = `many-<n>`), so
 //! telemetry `default` pays its full per-context cost (shape, example
 //! context and dedupe) on every read instead of hitting the dedupe set.
-//! It is not in ITD, so it is not comparable across SDKs.
+//! It is not in ITD, so it is not comparable across SDKs, and its lines
+//! never go into `QUONFIG_BENCH_OUT`: that file stays exactly the ITD
+//! lines (`bench/README.md` "Output"), so cross-SDK tooling that joins on
+//! scenario and case sees no stray row. They go to
+//! `QUONFIG_BENCH_EXTRA_OUT` when set, else to stderr prefixed `extra: `.
 //!
 //! Environment:
 //!
 //! - `QUONFIG_ITD_DIR`: integration-test-data checkout (default
 //!   `../integration-test-data` next to sdk-rust).
-//! - `QUONFIG_BENCH_OUT=<file>`: JSON lines go here (default stdout).
+//! - `QUONFIG_BENCH_OUT=<file>`: ITD JSON lines go here (default stdout).
+//! - `QUONFIG_BENCH_EXTRA_OUT=<file>`: the non-ITD `many-contexts` JSON
+//!   lines go here (default: stderr, prefixed `extra: `).
 //! - `QUONFIG_BENCH_ONLY=<scenario>`: run one scenario.
 //! - `QUONFIG_BENCH_SDK_VERSION`, `QUONFIG_BENCH_CPU`,
 //!   `QUONFIG_BENCH_RUNTIME`: the `sdk_version`, `cpu` and `runtime`
@@ -355,7 +361,7 @@ fn check_sinks(targets: &[Target]) {
         let mut waiting = false;
         for tg in targets {
             if let Some(sink) = &tg.sink {
-                if sink.post_count() == 0 {
+                if telemetry_posts(sink) == 0 {
                     waiting = true;
                     let case = &tg.scenario.cases[0];
                     let ctx = case
@@ -374,11 +380,11 @@ fn check_sinks(targets: &[Target]) {
     let mut posts = 0;
     for tg in targets {
         if let Some(sink) = &tg.sink {
-            posts += sink.post_count();
+            let n = telemetry_posts(sink);
+            posts += n;
             eprintln!(
-                "telemetry sink for {}: {} POSTs before measuring",
-                tg.scenario.id,
-                sink.post_count()
+                "telemetry sink for {}: {n} POSTs before measuring",
+                tg.scenario.id
             );
         }
     }
@@ -387,6 +393,16 @@ fn check_sinks(targets: &[Target]) {
         "the telemetry sink received no POST: telemetry \"default\" is not sending, so its \
          lines would be mislabeled"
     );
+}
+
+/// How many POSTs the sink received. Other methods do not count: sdk-go's
+/// benchSink counts only `r.Method == POST`, and the README asks for a
+/// telemetry POST.
+fn telemetry_posts(sink: &TelemetryStub) -> usize {
+    sink.requests()
+        .iter()
+        .filter(|r| r.line.starts_with("POST "))
+        .count()
 }
 
 fn env_or(name: &str, default: &str) -> String {
@@ -401,6 +417,7 @@ fn main() {
     let full = std::env::args().any(|a| a == "--bench");
     let only = env_or("QUONFIG_BENCH_ONLY", "");
     let out_path = env_or("QUONFIG_BENCH_OUT", "");
+    let extra_path = env_or("QUONFIG_BENCH_EXTRA_OUT", "");
     let sdk_version = env_or("QUONFIG_BENCH_SDK_VERSION", "unknown");
     let cpu = env_or("QUONFIG_BENCH_CPU", std::env::consts::ARCH);
     let runtime = env_or("QUONFIG_BENCH_RUNTIME", "rustc unknown");
@@ -445,6 +462,10 @@ fn main() {
             std::fs::File::create(&out_path).unwrap_or_else(|e| panic!("create {out_path}: {e}")),
         )
     };
+    // Non-ITD lines: their own file, or stderr. Never the ITD output.
+    let mut extra: Option<std::fs::File> = (full && !extra_path.is_empty()).then(|| {
+        std::fs::File::create(&extra_path).unwrap_or_else(|e| panic!("create {extra_path}: {e}"))
+    });
     let date = rfc3339_utc(
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -500,8 +521,15 @@ fn main() {
                     scenarios_version: file.version,
                 };
                 if full {
-                    writeln!(out, "{}", line.to_json()).expect("write a bench line");
-                    out.flush().expect("flush the bench output");
+                    if sc.id != MANY_CONTEXTS {
+                        writeln!(out, "{}", line.to_json()).expect("write a bench line");
+                        out.flush().expect("flush the bench output");
+                    } else if let Some(f) = extra.as_mut() {
+                        writeln!(f, "{}", line.to_json()).expect("write an extra bench line");
+                        f.flush().expect("flush the extra bench output");
+                    } else {
+                        eprintln!("extra: {}", line.to_json());
+                    }
                     let runs: Vec<String> = ns.iter().map(|x| format!("{x:.1}")).collect();
                     eprintln!(
                         "{}/{} telemetry={} {mode}: {} ns/op, {} allocs/op, {} B/op (runs: {})",
