@@ -154,6 +154,20 @@ impl DeliveryHooks {
         self
     }
 
+    /// Connects the SSE stream to `url` (plus the SSE path) instead of
+    /// `stream.` plus the primary host (Go `withTestStreamURLOverride`).
+    pub fn stream_url(mut self, url: impl Into<String>) -> Self {
+        self.0.stream_url = Some(url.into());
+        self
+    }
+
+    /// Records every wait the delivery workers request (Go
+    /// `withTestWaitHook`).
+    pub fn wait_recorder(mut self, recorder: WaitRecorder) -> Self {
+        self.0.wait = crate::wait::WaitHook::with_recorder(recorder);
+        self
+    }
+
     /// Go's `shrinkInitCadence`: backoff 20ms doubling to 50ms, progress
     /// lines every 100ms.
     pub fn fast_init_cadence(mut self) -> Self {
@@ -330,7 +344,9 @@ impl Diagnostics {
     }
 }
 
-pub use crate::test_stub::{HttpStub, StubReply, StubRequest, StubStep, TelemetryStub};
+pub use crate::test_stub::{
+    HttpStub, StreamFn, StubReply, StubRequest, StubStep, StubStream, TelemetryStub,
+};
 
 /// How many SDK-owned threads (`quonfig-sdk`, `quonfig-callbacks`) are
 /// running in this process.
@@ -350,6 +366,28 @@ pub fn config_update_counts(client: &crate::Client) -> (u64, u64) {
             cb.stats.errors.load(Ordering::Relaxed),
         )
     })
+}
+
+/// The SSE worker's Layer 1 counters (Go `workerMetrics`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SseCounts {
+    /// Connection attempts.
+    pub connect_attempts: u64,
+    /// `worker_restart_total{layer="1",reason="stream_ended"}`.
+    pub restarts_stream_ended: u64,
+    /// `worker_restart_total{layer="1",reason="connect_failed"}`.
+    pub restarts_connect_failed: u64,
+}
+
+/// The client's SSE counters.
+pub fn sse_counts(client: &crate::Client) -> SseCounts {
+    use std::sync::atomic::Ordering;
+    let m = &client.shared().sse_metrics;
+    SseCounts {
+        connect_attempts: m.connect_attempts.load(Ordering::Relaxed),
+        restarts_stream_ended: m.restarts_stream_ended.load(Ordering::Relaxed),
+        restarts_connect_failed: m.restarts_connect_failed.load(Ordering::Relaxed),
+    }
 }
 
 /// Parses a Quonfig ISO 8601 duration (ITD `tests/duration/grammar.yaml`).

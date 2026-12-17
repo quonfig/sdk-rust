@@ -74,6 +74,37 @@ pub(crate) struct InitConfig {
     pub(crate) timeout: Duration,
     pub(crate) cadence: Cadence,
     pub(crate) log: Logger,
+    /// Starts the background workers (the SSE stream) once, when init
+    /// decides the client is usable: at the first install or the continue
+    /// decision, never after a fail. So the first HTTP fetch always beats
+    /// SSE (Go `startBackgroundWorkers`).
+    pub(crate) background: Background,
+}
+
+/// A one-shot starter for the background workers.
+#[derive(Default)]
+pub(crate) struct Background(Option<Box<dyn FnOnce() + Send + Sync>>);
+
+impl Background {
+    pub(crate) fn new(f: impl FnOnce() + Send + Sync + 'static) -> Self {
+        Self(Some(Box::new(f)))
+    }
+
+    fn start(&mut self) {
+        if let Some(f) = self.0.take() {
+            f();
+        }
+    }
+}
+
+impl std::fmt::Debug for Background {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "Background(pending)"
+        } else {
+            "Background(none)"
+        })
+    }
 }
 
 /// One attempt, summarized (Go `initAttempt`).
@@ -158,6 +189,9 @@ impl Loop {
     fn decide(&mut self, d: Result<(), InitError>) {
         if !self.decided {
             self.decided = true;
+            if d.is_ok() {
+                self.cfg.background.start();
+            }
             self.shared.ready_latch.decide(d);
         }
     }

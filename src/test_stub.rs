@@ -332,6 +332,62 @@ pub struct StubReply {
     /// Never answer: hold the request until the client gives up or the
     /// stub is dropped.
     pub hang: bool,
+    /// Stream the body: send the status and headers with no
+    /// `Content-Length`, then hand the connection to this function, which
+    /// writes the body (an SSE stream). The connection closes when it
+    /// returns.
+    pub stream: Option<StreamFn>,
+}
+
+/// The body writer of a streamed [`StubReply`].
+#[derive(Clone)]
+pub struct StreamFn(pub Arc<dyn Fn(&mut StubStream) + Send + Sync>);
+
+impl std::fmt::Debug for StreamFn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StreamFn")
+    }
+}
+
+/// A streamed response in progress (Go `http.ResponseWriter` plus
+/// `Flusher`).
+#[derive(Debug)]
+pub struct StubStream<'a> {
+    conn: &'a TcpStream,
+    closing: &'a std::sync::atomic::AtomicBool,
+}
+
+impl StubStream<'_> {
+    /// Writes and flushes `bytes`; false once the client has gone.
+    pub fn write(&mut self, bytes: &[u8]) -> bool {
+        let mut w = self.conn;
+        w.write_all(bytes).is_ok() && w.flush().is_ok()
+    }
+
+    /// Whether the client closed the connection or the stub is stopping.
+    pub fn done(&self) -> bool {
+        self.closing.load(std::sync::atomic::Ordering::Acquire) || peer_closed(self.conn)
+    }
+
+    /// Waits up to `d`; false when the client went away first.
+    pub fn sleep(&self, d: Duration) -> bool {
+        let until = std::time::Instant::now() + d;
+        while std::time::Instant::now() < until {
+            if self.done() {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        true
+    }
+
+    /// Holds the stream open until the client goes away (Go
+    /// `<-r.Context().Done()`).
+    pub fn hold(&self) {
+        while !self.done() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
 }
 
 impl StubReply {
@@ -357,6 +413,19 @@ impl StubReply {
     pub fn hang() -> Self {
         Self {
             hang: true,
+            ..Self::default()
+        }
+    }
+
+    /// Answer 200 `text/event-stream` and stream the body through `f`.
+    pub fn stream(f: impl Fn(&mut StubStream) + Send + Sync + 'static) -> Self {
+        Self {
+            status: 200,
+            headers: vec![
+                ("Content-Type".into(), "text/event-stream".into()),
+                ("Cache-Control".into(), "no-cache".into()),
+            ],
+            stream: Some(StreamFn(Arc::new(f))),
             ..Self::default()
         }
     }
@@ -475,6 +544,22 @@ fn serve_http(conn: &TcpStream, state: &HttpState) {
     }
     if !reply.delay.is_zero() {
         std::thread::sleep(reply.delay);
+    }
+    if let Some(StreamFn(f)) = &reply.stream {
+        let mut head = format!("HTTP/1.1 {} Stub\r\nConnection: close\r\n", reply.status);
+        for (k, v) in &reply.headers {
+            head.push_str(&format!("{k}: {v}\r\n"));
+        }
+        head.push_str("\r\n");
+        let mut s = StubStream {
+            conn,
+            closing: &state.closing,
+        };
+        if s.write(head.as_bytes()) {
+            f(&mut s);
+        }
+        let _ = conn.shutdown(Shutdown::Both);
+        return;
     }
     let mut head = format!(
         "HTTP/1.1 {} Stub\r\nContent-Length: {}\r\nConnection: close\r\n",

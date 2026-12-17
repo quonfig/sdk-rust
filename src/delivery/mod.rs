@@ -5,6 +5,7 @@
 
 pub(crate) mod cycle;
 pub(crate) mod init;
+pub(crate) mod sse;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -329,7 +330,7 @@ impl Transport {
 }
 
 /// An error and its sources, joined with ": ".
-fn error_chain(e: &dyn std::error::Error) -> String {
+pub(crate) fn error_chain(e: &dyn std::error::Error) -> String {
     let mut s = e.to_string();
     let mut cur = e.source();
     while let Some(c) = cur {
@@ -398,5 +399,7 @@ pub(crate) fn host_of(raw: &str) -> String {
     redact_url(raw)
 }
 
+#[cfg(test)]
+mod sse_client_tests;
 #[cfg(test)]
 mod tests;

@@ -431,6 +431,9 @@ fn hedge_fired_and_resolved_from_secondary_are_counted() {
         .with_bootstrap_env(BootstrapEnv::Map(Arc::new(HashMap::new())));
     b.delivery_hooks.log = Some(logs());
     let c = b.build().expect("build");
+    // build() returns at the first install, before the cycle that made it
+    // has finished counting; let it finish before the final send.
+    std::thread::sleep(Duration::from_millis(100));
     c.close();
     let (_, hedge, _, prim, sec) = failover_totals(&telemetry);
     assert_eq!((hedge, prim, sec), (1, 0, 1));
