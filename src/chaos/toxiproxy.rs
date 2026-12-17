@@ -19,6 +19,9 @@ use super::scenario::Inject;
 pub(crate) const SSE_PROXY: &str = "sse";
 /// The seeded proxy the SDK's HTTP config fetches go through.
 pub(crate) const HTTP_PROXY: &str = "http";
+/// The seeded proxy the failover and ordering rigs use as the secondary
+/// HTTP leg.
+pub(crate) const SECONDARY_PROXY: &str = "secondary";
 
 /// The admin API timeout for one request (Go's `http.Client` timeout).
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -156,6 +159,63 @@ pub(crate) fn plan_inject(inj: &Inject) -> Result<(Vec<ToxOp>, InjectionState), 
     }
     Err(format!(
         "inject: shape {inj:?} cannot be applied by this rig"
+    ))
+}
+
+/// One self-restoring fault of the failover and ordering rigs: the
+/// operations that apply it, and those that undo it `restore_after` later.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct FailoverPlan {
+    pub(crate) apply: Vec<ToxOp>,
+    pub(crate) restore: Vec<ToxOp>,
+    pub(crate) restore_after: Duration,
+}
+
+/// Translates a failover-rig inject alias into a self-restoring fault on
+/// the primary HTTP leg (or the SSE leg), as sdk-go `applyFailoverInject`.
+/// Each alias carries its own duration, so the rig needs no `clear`
+/// events. `Err` for any other shape: `validate_failover_events` rejects
+/// those before a scenario starts, so reaching one here is a rig bug.
+pub(crate) fn plan_failover_inject(inj: &Inject) -> Result<FailoverPlan, String> {
+    let name = if inj.name.is_empty() {
+        "primary_fault"
+    } else {
+        inj.name.as_str()
+    };
+    let toggle = |proxy: &str, ms: u64| FailoverPlan {
+        apply: vec![disable(proxy)],
+        restore: vec![ToxOp::SetEnabled {
+            proxy: proxy.to_owned(),
+            enabled: true,
+        }],
+        restore_after: Duration::from_millis(ms),
+    };
+    let toxic = |kind: &str, attr: &str, ms: u64| FailoverPlan {
+        apply: vec![add_toxic(HTTP_PROXY, name, kind, attrs(&[(attr, ms)]))],
+        restore: vec![ToxOp::RemoveToxic {
+            proxy: HTTP_PROXY.to_owned(),
+            name: name.to_owned(),
+        }],
+        restore_after: Duration::from_millis(ms),
+    };
+    if let Some(ms) = inj.primary_refused_ms {
+        // A disabled proxy refuses connections on its listen port.
+        return Ok(toggle(HTTP_PROXY, ms));
+    }
+    if let Some(ms) = inj.primary_hang_ms {
+        // A timeout toxic accepts the connection but never answers: the
+        // hang that starves the secondary without a per-leg deadline.
+        return Ok(toxic("timeout", "timeout", ms));
+    }
+    if let Some(ms) = inj.primary_latency_ms {
+        return Ok(toxic("latency", "latency", ms));
+    }
+    if let Some(ms) = inj.sse_down_ms {
+        // f05: the SSE leg goes down while both HTTP legs stay up.
+        return Ok(toggle(SSE_PROXY, ms));
+    }
+    Err(format!(
+        "failover inject: shape {inj:?} cannot be applied by this rig"
     ))
 }
 
