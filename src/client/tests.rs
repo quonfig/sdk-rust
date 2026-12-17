@@ -254,7 +254,10 @@ fn config_errors_return_before_reading_the_tokens_file() {
             .build()
     });
     config_err(r);
-    assert!(lines.is_empty(), "delivery-mode config error logged: {lines:?}");
+    assert!(
+        lines.is_empty(),
+        "delivery-mode config error logged: {lines:?}"
+    );
 }
 
 #[test]
