@@ -4,9 +4,8 @@
 //! `sse_state_order_test.go` and the SSE path of
 //! `guard_rejected_counting_test.go` / `refresh_liveness_test.go`.
 //!
-//! The fallback poller lands in milestone 9b, so the assertions of 9a and
-//! Test 10.1 that go through it (the poller engages, `get` returns v2,
-//! `falling_back`) are added there; the rest is here.
+//! As in Go's `firstFrameRig`, the fallback poller polls every 20ms once
+//! engaged; its threshold is 10s unless a test shrinks it (9a, 9c: 1s).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -38,6 +37,8 @@ struct Rig {
     edges: Arc<Mutex<Vec<(bool, Instant)>>>,
     sse_sleeps: Arc<Mutex<Vec<Duration>>>,
     saw_connected: Arc<Mutex<Option<Instant>>>,
+    /// `fallback_poller_active()` was ever true.
+    saw_poller: Arc<AtomicBool>,
     logs: Logs,
     stop_sampling: Arc<AtomicBool>,
 }
@@ -49,10 +50,12 @@ fn builder(url: &str, logs: &Logs) -> ClientBuilder {
         .all_telemetry_disabled()
         .quonfig_user_context(false)
         .init_timeout(Duration::from_secs(5))
+        .fallback_poll(true, Duration::from_millis(20))
         .with_bootstrap_env(BootstrapEnv::Map(Arc::new(HashMap::new())));
     b.delivery_hooks = DeliveryTestHooks {
         log: Some(Arc::clone(logs)),
         stream_url: Some(url.to_owned()),
+        fallback_threshold: Some(Duration::from_secs(10)),
         ..DeliveryTestHooks::default()
     };
     b
@@ -109,15 +112,20 @@ impl Rig {
         // between two observations still counts.
         let saw_connected: Arc<Mutex<Option<Instant>>> = Arc::default();
         let stop_sampling = Arc::new(AtomicBool::new(false));
-        let (c, saw, stop) = (
+        let saw_poller = Arc::new(AtomicBool::new(false));
+        let (c, saw, stop, sp) = (
             client.clone(),
             Arc::clone(&saw_connected),
             Arc::clone(&stop_sampling),
+            Arc::clone(&saw_poller),
         );
         std::thread::spawn(move || {
             while !stop.load(Ordering::Acquire) {
                 if c.connection_state() == ConnectionState::Connected {
                     lock(&saw).get_or_insert_with(Instant::now);
+                }
+                if c.fallback_poller_active() {
+                    sp.store(true, Ordering::Release);
                 }
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -131,6 +139,7 @@ impl Rig {
             edges,
             sse_sleeps,
             saw_connected,
+            saw_poller,
             logs,
             stop_sampling,
         }
@@ -191,7 +200,27 @@ fn poll_until(within: Duration, f: impl Fn() -> bool) -> bool {
 /// 9a: every attempt is 200 + headers, then close.
 #[test]
 fn first_frame_9a_headers_only_is_a_failed_attempt() {
-    let rig = Rig::new(|_, _| {});
+    // The threshold (1s) is longer than the longest reconnect sleep at the
+    // initial delay (500ms). With the backoff reset and the engage timer
+    // cancelled on every 200, the stream is never down that long, so the
+    // poller never engages and config stays frozen at v1. Only treating
+    // the frameless 200 as a failed attempt lets the timer run out.
+    let rig = Rig::with(
+        |_, _| {},
+        |mut b| {
+            b.delivery_hooks.fallback_threshold = Some(Duration::from_secs(1));
+            b
+        },
+    );
+    // Anti-vacuity: assert through the value the fallback poller delivers.
+    assert!(
+        poll_until(Duration::from_secs(3), || rig
+            .client
+            .fallback_poller_active()
+            && value(&rig.client) == "v2"),
+        "the fallback poller never delivered v2: frameless 200s kept cancelling the engage timer"
+    );
+    assert_eq!(rig.client.connection_state(), ConnectionState::FallingBack);
     rig.sleep_until(Duration::from_secs(3));
     // Requested sleeps are >= 250ms, 500ms, 1s, 2s (Test 2), so at most 4
     // attempts fit in 3s; a backoff reset on every 200 allows about 10.
@@ -213,8 +242,7 @@ fn first_frame_9a_headers_only_is_a_failed_attempt() {
         lock(&rig.saw_connected).is_none(),
         "connection_state() was Connected after frameless 200s"
     );
-    assert_eq!(rig.client.connection_state(), ConnectionState::Initializing);
-    assert_eq!(value(&rig.client), "v1");
+    assert_eq!(rig.client.connection_state(), ConnectionState::FallingBack);
 }
 
 /// 9b: headers early, the first frame (a keepalive) 1s later.
@@ -252,9 +280,15 @@ fn first_frame_9b_connected_at_first_frame_not_headers() {
 /// 9c: one keepalive then close, every attempt.
 #[test]
 fn first_frame_9c_keepalive_then_close_resets_backoff() {
-    let rig = Rig::new(|_, s| {
-        s.write(b": keepalive\n\n");
-    });
+    let rig = Rig::with(
+        |_, s| {
+            s.write(b": keepalive\n\n");
+        },
+        |mut b| {
+            b.delivery_hooks.fallback_threshold = Some(Duration::from_secs(1));
+            b
+        },
+    );
     rig.sleep_until(Duration::from_millis(2500));
     let conns = rig.conns();
     let edges = rig.connected_edges().len();
@@ -269,7 +303,11 @@ fn first_frame_9c_keepalive_then_close_resets_backoff() {
             "sleep #{i} = {s:?}: a session with a frame must reset the backoff"
         );
     }
-    assert_eq!(value(&rig.client), "v1");
+    assert!(
+        !rig.saw_poller.load(Ordering::Acquire),
+        "the fallback poller engaged although every attempt delivered a keepalive"
+    );
+    assert_eq!(value(&rig.client), "v1", "no poll should have run");
 }
 
 /// 9d: control, a snapshot envelope on a held stream.
@@ -288,6 +326,10 @@ fn first_frame_9d_snapshot_connects() {
     );
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(rig.connected_edges().len(), 1);
+    assert!(
+        !rig.client.fallback_poller_active(),
+        "the fallback poller engaged on a healthy stream"
+    );
     assert_eq!(rig.config_hits.load(Ordering::SeqCst), 1, "init only");
     assert_eq!(rig.client.held_generation(), 2);
     assert!(!rig.client.sse_failed_over_to_secondary());
@@ -410,7 +452,10 @@ fn sse_install_runs_on_config_update() {
 
 #[test]
 fn sse_disabled_never_connects() {
-    let rig = Rig::with(|_, s| s.hold(), |b| b.sse(false));
+    let rig = Rig::with(
+        |_, s| s.hold(),
+        |b| b.sse(false).fallback_poll(false, Duration::ZERO),
+    );
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(rig.conns(), 0);
     assert_eq!(rig.client.connection_state(), ConnectionState::Initializing);

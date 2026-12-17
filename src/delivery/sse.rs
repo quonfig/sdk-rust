@@ -64,6 +64,7 @@ pub(crate) struct SseMetrics {
 }
 
 /// What the worker needs (Go `sseClientConfig`).
+#[derive(Clone)]
 pub(crate) struct SseConfig {
     /// The full stream URL, path included.
     pub(crate) url: String,
@@ -128,15 +129,26 @@ impl SseConfig {
 #[derive(Debug)]
 pub(crate) struct SseHandle {
     stop: watch::Sender<bool>,
-    #[cfg_attr(not(test), allow(dead_code))]
     task: tokio::task::JoinHandle<()>,
 }
+
+/// How long [`SseHandle::stop_and_wait`] waits for the worker (Go
+/// `sseClient.Stop`).
+pub(crate) const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 impl SseHandle {
     /// Signals the worker to stop; it ends the connection and reports a
     /// final disconnected edge.
     pub(crate) fn stop(&self) {
         self.stop.send_replace(true);
+    }
+
+    /// Signals the stop and waits for the worker to exit, up to
+    /// [`STOP_TIMEOUT`] (Go `sseClient.Stop`: a wedged worker must not
+    /// deadlock close). Runs on the SDK runtime.
+    pub(crate) async fn stop_and_wait(self) {
+        self.stop();
+        let _ = tokio::time::timeout(STOP_TIMEOUT, self.task).await;
     }
 
     /// Whether the worker task has exited.
@@ -360,6 +372,10 @@ impl Worker {
     async fn run(mut self, mut stop: watch::Receiver<bool>) {
         let mut delay = self.cfg.initial_delay;
         loop {
+            // A stop that raced the backoff timer: no further attempt.
+            if *stop.borrow() {
+                break;
+            }
             let ok = self.connect_once(&mut stop).await;
             if *stop.borrow() {
                 break;
@@ -561,7 +577,7 @@ impl Drop for Worker {
 }
 
 /// Resolves once a stop is signalled (or its sender is gone).
-async fn stopped(rx: &mut watch::Receiver<bool>) {
+pub(crate) async fn stopped(rx: &mut watch::Receiver<bool>) {
     loop {
         if *rx.borrow_and_update() {
             return;

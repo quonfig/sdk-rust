@@ -168,6 +168,23 @@ impl DeliveryHooks {
         self
     }
 
+    /// Replaces the 120s SSE-down window before the fallback poller
+    /// engages (Go `withTestFallbackPollThreshold`).
+    pub fn fallback_threshold(mut self, d: Duration) -> Self {
+        self.0.fallback_threshold = Some(d);
+        self
+    }
+
+    /// Maps every requested wait to the one actually slept, after the
+    /// recorder (if any) saw the request (Go `withTestWaitHook`).
+    pub fn wait_map(
+        mut self,
+        map: Arc<dyn Fn(WaitKind, Duration) -> Duration + Send + Sync>,
+    ) -> Self {
+        self.0.wait = self.0.wait.mapped(map);
+        self
+    }
+
     /// Go's `shrinkInitCadence`: backoff 20ms doubling to 50ms, progress
     /// lines every 100ms.
     pub fn fast_init_cadence(mut self) -> Self {
@@ -387,6 +404,19 @@ pub fn sse_counts(client: &crate::Client) -> SseCounts {
         connect_attempts: m.connect_attempts.load(Ordering::Relaxed),
         restarts_stream_ended: m.restarts_stream_ended.load(Ordering::Relaxed),
         restarts_connect_failed: m.restarts_connect_failed.load(Ordering::Relaxed),
+    }
+}
+
+/// `worker_restart_total{layer}`: layer 1 counts SSE reconnects after an
+/// abnormal end (both reasons), layer 2 the supervisor's restarts of the
+/// fallback poller.
+pub fn worker_restart_total(client: &crate::Client, layer: u8) -> u64 {
+    match layer {
+        1 => {
+            let c = sse_counts(client);
+            c.restarts_stream_ended + c.restarts_connect_failed
+        }
+        l => client.shared().supervisor_restarts(l),
     }
 }
 

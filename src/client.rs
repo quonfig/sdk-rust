@@ -1,8 +1,8 @@
 //! The client and its builder (plan sections 5.1, 5.2, 5.6 and 5.7).
 //!
-//! Datadir mode only so far: `build()` loads and installs the workspace.
-//! Delivery mode (an SDK key without a datadir) arrives with the transport
-//! in milestone 8.
+//! Datadir mode: `build()` loads and installs the workspace. Delivery mode
+//! (an SDK key without a datadir): `build()` runs the init policy, then the
+//! background workers start: SSE and the supervised fallback poller.
 //!
 //! Ownership (plan section 5.7): a [`Client`] is a cheap handle onto an
 //! `Arc<Handle>`; the handle owns the SDK threads and holds an
@@ -25,7 +25,9 @@ use crate::config::{ConfigEnvelope, effective_send_to_client_sdk};
 use crate::context::Contexts;
 use crate::delivery::Transport;
 use crate::delivery::cycle::fetch_cycle;
-use crate::delivery::sse::{SseHandle, SseMetrics};
+use crate::delivery::poller::{FallbackPoller, PollerConfig};
+use crate::delivery::sse::{SseConfig, SseHandle, SseMetrics};
+use crate::delivery::supervisor::{Supervisor, SupervisorConfig, Worker as SupervisedWorker};
 use crate::env::BootstrapEnv;
 use crate::error::{BuildError, FetchError, WaitError};
 use crate::eval::Compiled;
@@ -134,6 +136,24 @@ pub(crate) struct Shared {
     sse: Mutex<Option<SseHandle>>,
     /// Layer 1 counters; they outlive one worker.
     pub(crate) sse_metrics: Arc<SseMetrics>,
+    /// The SSE worker's config, kept to start a fresh worker when the
+    /// client leaves auth-failed. Its callbacks hold `Weak<Shared>`.
+    sse_template: Mutex<Option<SseConfig>>,
+    /// The Layer 2 fallback poller, once the background workers started.
+    poller: Mutex<Option<Arc<FallbackPoller>>>,
+    /// The supervisor of the Layer 2 workers, once started.
+    supervisor: Mutex<Option<Supervisor>>,
+}
+
+/// What the background workers need (Go `startBackgroundWorkers`).
+pub(crate) struct BackgroundConfig {
+    pub(crate) transport: Arc<Transport>,
+    /// The SSE worker's config; `None` with `sse(false)`.
+    pub(crate) sse: Option<SseConfig>,
+    /// The poller's interval and threshold; `None` when it is off.
+    pub(crate) poll: Option<(Duration, Duration)>,
+    pub(crate) log: crate::telemetry::transport::Logger,
+    pub(crate) wait: crate::wait::WaitHook,
 }
 
 impl Shared {
@@ -155,6 +175,9 @@ impl Shared {
             sse_on_secondary: AtomicBool::new(false),
             sse: Mutex::new(None),
             sse_metrics: Arc::default(),
+            sse_template: Mutex::new(None),
+            poller: Mutex::new(None),
+            supervisor: Mutex::new(None),
         }
     }
 
@@ -180,13 +203,182 @@ impl Shared {
     /// The SDK's own bookkeeping for an SSE edge, run inline on the worker
     /// (Go `internalStateChange` + `handleSSEStateChange`).
     pub(crate) fn sse_state_changed(&self, connected: bool) {
-        let state = if connected {
-            ConnectionState::Connected
-        } else {
-            ConnectionState::Disconnected
-        };
+        let poller = lock(&self.poller).clone();
+        if let Some(p) = &poller {
+            p.set_sse_connected(connected);
+        }
+        if connected {
+            self.set_state(ConnectionState::Connected);
+            return;
+        }
+        // The poller's engage edge owns falling_back; no flicker to
+        // disconnected while it is engaged.
+        if poller.is_some_and(|p| p.active()) {
+            return;
+        }
+        self.set_state(ConnectionState::Disconnected);
+    }
+
+    fn set_state(&self, state: ConnectionState) {
         self.connection_state
             .store(state.to_u8(), Ordering::Release);
+    }
+
+    /// Starts the fallback poller under its supervisor, then SSE (Go
+    /// `startBackgroundWorkers`). Runs on the SDK runtime after the first
+    /// install or the `Continue` decision. A closed client starts nothing.
+    pub(crate) fn start_background(self: &Arc<Self>, bg: BackgroundConfig) {
+        let no_stream = bg.sse.is_none();
+        let mut workers = Vec::new();
+        if let Some((interval, threshold)) = bg.poll {
+            let mut pc = PollerConfig::new(interval, threshold);
+            pc.no_stream = no_stream;
+            pc.log = bg.log.clone();
+            pc.wait = bg.wait.clone();
+            // The callbacks hold Weak<Shared>: the poller lives in Shared.
+            let (weak, transport) = (Arc::downgrade(self), Arc::clone(&bg.transport));
+            pc.fetch = Some(Arc::new(move || {
+                let (weak, transport) = (Weak::clone(&weak), Arc::clone(&transport));
+                Box::pin(async move {
+                    match weak.upgrade() {
+                        Some(sh) => fetch_cycle(&sh, &transport, None).await.1,
+                        None => Ok(()),
+                    }
+                })
+            }));
+            let (weak, log) = (Arc::downgrade(self), bg.log.clone());
+            let threshold_used = if threshold.is_zero() {
+                crate::delivery::poller::DEFAULT_THRESHOLD
+            } else {
+                threshold
+            };
+            pc.on_engage = Some(Arc::new(move || {
+                if let Some(sh) = weak.upgrade() {
+                    sh.set_state(ConnectionState::FallingBack);
+                }
+                let iv = crate::delivery::init::go_duration(interval);
+                if no_stream {
+                    log.log(
+                        log::Level::Info,
+                        format!(
+                            "quonfig: Layer 2 fallback poller engaged (no SSE stream) interval={iv}"
+                        ),
+                    );
+                } else {
+                    log.log(log::Level::Warn, format!(
+                        "quonfig: Layer 2 fallback poller engaged (SSE not connected past threshold) interval={iv} threshold={}",
+                        crate::delivery::init::go_duration(threshold_used)
+                    ));
+                }
+            }));
+            let (weak, log) = (Arc::downgrade(self), bg.log.clone());
+            pc.on_disengage = Some(Arc::new(move || {
+                if let Some(sh) = weak.upgrade() {
+                    sh.set_state(ConnectionState::Connected);
+                }
+                log.log(
+                    log::Level::Info,
+                    "quonfig: Layer 2 fallback poller disengaged (SSE recovered)".into(),
+                );
+            }));
+            let weak = Arc::downgrade(self);
+            pc.on_auth_failed = Some(Arc::new(move |entered| {
+                if let Some(sh) = weak.upgrade() {
+                    sh.auth_failed_changed(entered, no_stream);
+                }
+            }));
+            let poller = Arc::new(FallbackPoller::new(pc));
+            *lock(&self.poller) = Some(Arc::clone(&poller));
+            workers.push(SupervisedWorker {
+                layer: 2,
+                run: Arc::new(move |stop| Box::pin(Arc::clone(&poller).run(stop))),
+            });
+        }
+        let sup = Supervisor::new(
+            SupervisorConfig {
+                log: bg.log.clone(),
+                wait: bg.wait.clone(),
+                ..SupervisorConfig::default()
+            },
+            workers,
+        );
+        {
+            // Checked under the slot's lock, which close takes after
+            // marking the client closed, so a supervisor is never left
+            // running.
+            let mut slot = lock(&self.supervisor);
+            if self.ready_latch.is_closed() {
+                return;
+            }
+            sup.start(&tokio::runtime::Handle::current());
+            *slot = Some(sup);
+        }
+        if let Some(sse) = bg.sse {
+            *lock(&self.sse_template) = Some(sse.clone());
+            self.start_sse(sse);
+        }
+    }
+
+    /// The transport side of the auth-failure rule (Go
+    /// `handleAuthFailed`, R3, R4, R6): on entry SSE stops and the state is
+    /// disconnected, never falling_back; on exit SSE restarts as a new
+    /// stream from its base backoff, or in polling mode the state goes back
+    /// to falling_back.
+    fn auth_failed_changed(&self, entered: bool, no_stream: bool) {
+        if entered {
+            self.stop_sse();
+            self.set_state(ConnectionState::Disconnected);
+            return;
+        }
+        if no_stream {
+            self.set_state(ConnectionState::FallingBack);
+            return;
+        }
+        self.set_state(ConnectionState::Disconnected);
+        let template = lock(&self.sse_template).clone();
+        if let Some(sse) = template {
+            self.start_sse(sse);
+        }
+    }
+
+    /// Signals the supervisor to stop its workers, if it runs.
+    fn stop_supervisor(&self) {
+        if let Some(s) = lock(&self.supervisor).take() {
+            s.signal_stop();
+        }
+    }
+
+    /// The close path's stop of the background workers (Go `Close`):
+    /// takes the SSE worker and the supervisor out of their slots and
+    /// returns a future, to run on the SDK runtime, that stops SSE (up to
+    /// 5s) and then the supervisor (up to 5s). Waiting means an in-flight
+    /// fetch cycle has finished its install before close returns.
+    fn take_workers_for_close(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let sse = lock(&self.sse).take();
+        let sup = lock(&self.supervisor).take();
+        // Signal both now, so they wind down together.
+        if let Some(h) = &sse {
+            h.stop();
+        }
+        if let Some(s) = &sup {
+            s.signal_stop();
+        }
+        async move {
+            if let Some(h) = sse {
+                h.stop_and_wait().await;
+            }
+            if let Some(s) = sup {
+                s.stop().await;
+            }
+        }
+    }
+
+    /// `worker_restart_total{layer}` of the supervisor (layer 2).
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn supervisor_restarts(&self, layer: u8) -> u64 {
+        lock(&self.supervisor)
+            .as_ref()
+            .map_or(0, |s| s.restart_total(layer))
     }
 
     /// Starts the SSE worker on the current runtime, unless the client is
@@ -201,6 +393,11 @@ impl Shared {
             cfg,
             &tokio::runtime::Handle::current(),
         ));
+    }
+
+    /// Whether the fallback poller is engaged.
+    pub(crate) fn fallback_poller_active(&self) -> bool {
+        lock(&self.poller).as_ref().is_some_and(|p| p.active())
     }
 
     /// Stops the SSE worker, if one runs.
@@ -355,6 +552,11 @@ pub(crate) struct Tasks {
 /// clock; this only guards against a stalled runtime.
 const TELEMETRY_REPLY_BOUND: Duration = Duration::from_secs(10);
 
+/// How long a blocking `close()` waits, in real time, for the background
+/// workers to stop. SSE and the supervisor each bound their own wait to 5s
+/// on the SDK clock; this only guards against a stalled runtime.
+const WORKER_STOP_BOUND: Duration = Duration::from_secs(15);
+
 impl Tasks {
     /// Starts the SDK runtime.
     fn start(runtime: RuntimeOptions) -> Result<Self, String> {
@@ -399,6 +601,26 @@ impl Tasks {
             .map_err(|_| "the telemetry task did not start".to_owned())?;
         self.telemetry = Some(commands);
         Ok(())
+    }
+
+    /// Runs the close path's worker stop on the SDK runtime and blocks
+    /// until it has finished (bounded).
+    fn stop_workers(&self, stop: impl std::future::Future<Output = ()> + Send + 'static) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.rt.spawn(async move {
+            stop.await;
+            let _ = tx.send(());
+        });
+        let _ = rx.recv_timeout(WORKER_STOP_BOUND);
+    }
+
+    /// [`Self::stop_workers`] without blocking the caller's thread. The
+    /// wait runs on the SDK runtime, so this works on any executor.
+    async fn stop_workers_async(
+        &self,
+        stop: impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
+        let _ = self.rt.spawn(stop).await;
     }
 
     /// The final telemetry send, then the runtime stops (P8). Blocking
@@ -478,7 +700,18 @@ impl Handle {
         let first = !self.closed.swap(true, Ordering::AcqRel);
         if first {
             self.shared.ready_latch.close();
-            self.shared.stop_sse();
+            match &self.tasks {
+                // Go `Close`: SSE and the supervisor are stopped and waited
+                // for (bounded) before the final telemetry send.
+                Some(t) if !on_sdk_thread() => {
+                    t.stop_workers(self.shared.take_workers_for_close());
+                }
+                // On an SDK thread waiting could deadlock: signal only.
+                _ => {
+                    self.shared.stop_sse();
+                    self.shared.stop_supervisor();
+                }
+            }
             if let Some(cb) = &self.shared.callbacks {
                 cb.stop();
             }
@@ -508,6 +741,7 @@ impl Drop for Handle {
     fn drop(&mut self) {
         self.shared.ready_latch.close();
         self.shared.stop_sse();
+        self.shared.stop_supervisor();
         // Signal only: the callback thread exits once its queue drains.
         if let Some(cb) = &self.shared.callbacks {
             cb.stop();
@@ -727,7 +961,11 @@ impl Client {
     /// call from inside `on_config_update`. Getters keep answering from the
     /// config the client holds.
     ///
-    /// With telemetry on, `close()` first sends the current telemetry
+    /// It first stops the SSE stream and the fallback poller and waits for
+    /// each to exit (at most 5 seconds each), so a config fetch in flight
+    /// has finished before `close()` returns.
+    ///
+    /// With telemetry on, `close()` then sends the current telemetry
     /// window in one POST bounded by 5 seconds; batches kept from earlier
     /// failed sends are abandoned.
     pub fn close(&self) {
@@ -743,7 +981,11 @@ impl Client {
         let first = !h.closed.swap(true, Ordering::AcqRel);
         if first {
             h.shared.ready_latch.close();
-            h.shared.stop_sse();
+            let stop = h.shared.take_workers_for_close();
+            match &h.tasks {
+                Some(t) => t.stop_workers_async(stop).await,
+                None => drop(stop),
+            }
             if let Some(cb) = &h.shared.callbacks {
                 cb.stop();
             }
@@ -794,6 +1036,14 @@ impl Client {
     /// is the highest generation installed so far (Go `HeldGeneration`).
     pub fn held_generation(&self) -> i64 {
         lock(&self.shared().install).held_generation
+    }
+
+    /// Whether the fallback poller is engaged: the stream has been down past
+    /// the 120s window (or there is no stream) and the client polls instead.
+    /// False when fallback polling is off or has not engaged (Go
+    /// `FallbackPollerActive`).
+    pub fn fallback_poller_active(&self) -> bool {
+        self.shared().fallback_poller_active()
     }
 
     /// The installed snapshot, if any.
@@ -851,6 +1101,8 @@ pub struct ClientBuilder {
     hedge_delay: Option<Duration>,
     hedge_abort: Option<Duration>,
     sse: Option<bool>,
+    /// `fallback_poll(enabled, interval)`; `None` means on at 60s.
+    fallback_poll: Option<(bool, Duration)>,
     #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) delivery_hooks: DeliveryTestHooks,
 }
@@ -870,6 +1122,9 @@ pub(crate) struct DeliveryTestHooks {
     pub(crate) wait: crate::wait::WaitHook,
     pub(crate) sse_read_timeout: Option<Duration>,
     pub(crate) sse_observer: Option<crate::delivery::sse::StateSink>,
+    /// Replaces the 120s SSE-down window before the fallback poller
+    /// engages (Go `testFallbackPollThreshold`).
+    pub(crate) fallback_threshold: Option<Duration>,
 }
 
 /// The telemetry setters' values; `None` means the default.
@@ -1273,6 +1528,20 @@ impl ClientBuilder {
         self
     }
 
+    /// The fallback poller (Layer 2). While the stream is connected it is
+    /// idle; once the stream has been down for 120 seconds (or at once with
+    /// [`sse(false)`](Self::sse)) it fetches config every `interval` until
+    /// the stream recovers. Default: enabled, every 60 seconds. Pass
+    /// `fallback_poll(false, Duration::ZERO)` to turn it off, at the cost of
+    /// stale config during a stream outage.
+    ///
+    /// [`build`](Self::build) returns [`BuildError::Config`] for
+    /// `enabled` with a zero `interval`.
+    pub fn fallback_poll(mut self, enabled: bool, interval: Duration) -> Self {
+        self.fallback_poll = Some((enabled, interval));
+        self
+    }
+
     /// Delivery test seams. Not covered by semver.
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
@@ -1350,6 +1619,11 @@ impl ClientBuilder {
         }
         if self.logger_key.as_deref() == Some("") {
             return Err(BuildError::Config("logger_key must not be empty".into()));
+        }
+        if matches!(self.fallback_poll, Some((true, d)) if d.is_zero()) {
+            return Err(BuildError::Config(
+                "fallback poll interval must be positive when enabled".into(),
+            ));
         }
         if let Some(urls) = &self.api_urls {
             if urls.is_empty() || urls.iter().any(String::is_empty) {
@@ -1465,6 +1739,7 @@ impl ClientBuilder {
 
         let mut init = None;
         let mut sse = None;
+        let mut poll = None;
         if let (true, Some(t), Some(key)) = (delivery, tasks.as_mut(), sdk_key.as_deref()) {
             // In delivery mode the SDK key picks the environment.
             if let Some(e) = &environment {
@@ -1519,7 +1794,24 @@ impl ClientBuilder {
                     background: crate::delivery::init::Background::default(),
                 },
             ));
-            if self.sse.unwrap_or(true) {
+            let (poll_enabled, poll_interval) = self
+                .fallback_poll
+                .unwrap_or((true, crate::delivery::poller::DEFAULT_INTERVAL));
+            let sse_enabled = self.sse.unwrap_or(true);
+            delivery_log.log(
+                log::Level::Info,
+                polling_mode_line(sse_enabled, poll_enabled, poll_interval),
+            );
+            if poll_enabled && !poll_interval.is_zero() {
+                #[allow(unused_mut)]
+                let mut threshold = crate::delivery::poller::DEFAULT_THRESHOLD;
+                #[cfg(any(test, feature = "test-hooks"))]
+                if let Some(t) = self.delivery_hooks.fallback_threshold {
+                    threshold = t;
+                }
+                poll = Some((poll_interval, threshold));
+            }
+            if sse_enabled {
                 #[allow(unused_mut)]
                 let mut url = crate::delivery::sse::stream_url_for(&api_urls[0]);
                 #[cfg(any(test, feature = "test-hooks"))]
@@ -1529,7 +1821,7 @@ impl ClientBuilder {
                 let http = crate::http::sse_client().map_err(|e| {
                     BuildError::Config(format!("could not build the SSE HTTP client: {e}"))
                 })?;
-                sse = Some((url, key.to_owned(), http, delivery_log));
+                sse = Some((url, key.to_owned(), http, delivery_log.clone()));
             }
         }
 
@@ -1557,15 +1849,25 @@ impl ClientBuilder {
         }
         let (transport, mut cfg) = init.expect("delivery mode has a transport");
         let shared = Arc::clone(&client.handle.shared);
-        if let Some((url, key, http, log)) = sse {
-            let (sh, sh2) = (Arc::clone(&shared), Arc::clone(&shared));
-            let mut sc = crate::delivery::sse::SseConfig::new(
+        let sse = sse.map(|(url, key, http, log)| {
+            // Weak: the config is kept in Shared to restart SSE after
+            // auth-failed.
+            let (w1, w2) = (Arc::downgrade(&shared), Arc::downgrade(&shared));
+            let mut sc = SseConfig::new(
                 url,
                 key,
                 http,
-                Arc::new(move |env| sh.install_sse(env)),
+                Arc::new(move |env| {
+                    if let Some(sh) = w1.upgrade() {
+                        sh.install_sse(env);
+                    }
+                }),
             );
-            sc.on_state = Some(Arc::new(move |v| sh2.sse_state_changed(v)));
+            sc.on_state = Some(Arc::new(move |v| {
+                if let Some(sh) = w2.upgrade() {
+                    sh.sse_state_changed(v);
+                }
+            }));
             sc.log = log;
             sc.metrics = Arc::clone(&shared.sse_metrics);
             #[cfg(any(test, feature = "test-hooks"))]
@@ -1577,14 +1879,49 @@ impl ClientBuilder {
                 }
                 sc.observer.clone_from(&h.sse_observer);
             }
-            let sh = Arc::clone(&shared);
-            cfg.background = crate::delivery::init::Background::new(move || sh.start_sse(sc));
-        }
+            sc
+        });
+        #[cfg(any(test, feature = "test-hooks"))]
+        let wait = self.delivery_hooks.wait.clone();
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        let wait = crate::wait::WaitHook::default();
+        let bg = BackgroundConfig {
+            transport: Arc::clone(&transport),
+            sse,
+            poll,
+            log: cfg.log.clone(),
+            wait,
+        };
+        let sh = Arc::clone(&shared);
+        cfg.background = crate::delivery::init::Background::new(move || sh.start_background(bg));
         if let Some(t) = &client.handle.tasks {
             t.rt.spawn(crate::delivery::init::run(shared, transport, cfg));
         }
         Ok(Started::Init(PendingInit { client }))
     }
+}
+
+/// The startup line naming the background refresh mode (Go
+/// `logPollingMode`). The threshold is the default even under the test
+/// seam, as in Go.
+fn polling_mode_line(sse: bool, poll: bool, interval: Duration) -> String {
+    let mode = match (sse, poll) {
+        (true, true) => "sse-with-fallback-poll",
+        (true, false) => "sse-only",
+        (false, true) => "fallback-poll-only",
+        (false, false) => "no-background-refresh",
+    };
+    let mut line = format!(
+        "quonfig: polling configuration mode={mode} sse_enabled={sse} fallback_poll_enabled={poll}"
+    );
+    if poll {
+        line.push_str(&format!(
+            " fallback_poll_interval={} fallback_poll_threshold={}",
+            crate::delivery::init::go_duration(interval),
+            crate::delivery::init::go_duration(crate::delivery::poller::DEFAULT_THRESHOLD)
+        ));
+    }
+    line
 }
 
 /// What [`ClientBuilder::start`] produced.
