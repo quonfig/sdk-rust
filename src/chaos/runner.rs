@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 use super::events::validate_events;
 use super::expr::{EvalCtx, evaluate};
 use super::probe::Probe;
-use super::scenario::{Event, ScenarioRun, Setup, parse_scenario};
+use super::scenario::{Event, Process, ScenarioRun, Setup, parse_scenario};
 use super::step::{ExpState, Report, SkipTally, finish, report_expectation, step};
 use super::toxiproxy::{
     HTTP_PROXY, InjectionState, SSE_PROXY, ToxOp, Toxiproxy, plan_clear, plan_inject,
@@ -41,7 +41,8 @@ use crate::{Client, ClientBuilder, OnInitFailure};
 pub(crate) fn init_failure_mode(s: &Setup) -> Result<Option<(OnInitFailure, Duration)>, String> {
     let mode = match s.on_init_failure.as_str() {
         "" => {
-            if s.init_timeout_ms.is_some() || s.catch_init_failure {
+            // Go `InitTimeoutMs != 0`: an explicit 0 counts as unset.
+            if s.init_timeout_ms.is_some_and(|ms| ms != 0) || s.catch_init_failure {
                 return Err(
                     "init_timeout_ms/catch_init_failure set without on_init_failure".to_owned(),
                 );
@@ -60,6 +61,22 @@ pub(crate) fn init_failure_mode(s: &Setup) -> Result<Option<(OnInitFailure, Dura
             s.on_init_failure
         )),
     }
+}
+
+/// How long a test runs: `wall_clock_seconds`, or 30s when it is unset or
+/// 0 (Go `if wallClock <= 0 { 30s }`).
+pub(crate) fn wall_clock(s: &Setup) -> Duration {
+    Duration::from_secs(s.wall_clock_seconds.filter(|&n| n > 0).unwrap_or(30))
+}
+
+/// How many times `kill_sse_proxy` blips the SSE proxy and how far apart
+/// the blips start; an unset or 0 count is 1 and an unset or 0 interval is
+/// 1s, as in Go.
+pub(crate) fn kill_plan(p: &Process) -> (u32, Duration) {
+    (
+        p.count.filter(|&n| n > 0).unwrap_or(1),
+        Duration::from_millis(p.interval_ms.filter(|&ms| ms > 0).unwrap_or(1000)),
+    )
 }
 
 /// `05` for `05-sse-down.yaml`.
@@ -101,7 +118,7 @@ struct Rig {
 /// The chaos events of one test, run on their own threads against the
 /// test's t=0. A scenario that ends cancels the events still waiting, so
 /// none fires into the next scenario.
-struct Events {
+pub(crate) struct Events {
     tp: Toxiproxy,
     baseline: Instant,
     injections: Mutex<HashMap<String, InjectionState>>,
@@ -110,6 +127,32 @@ struct Events {
 }
 
 impl Events {
+    pub(crate) fn new(tp: Toxiproxy) -> Self {
+        Self {
+            tp,
+            baseline: Instant::now(),
+            injections: Mutex::default(),
+            errors: Mutex::default(),
+            done: (Mutex::new(false), Condvar::new()),
+        }
+    }
+
+    /// Runs `ev` on its own thread at `baseline + at_ms`, unless the
+    /// scenario ends first.
+    pub(crate) fn schedule(self: &Arc<Self>, ev: Event) -> JoinHandle<()> {
+        let events = Arc::clone(self);
+        std::thread::spawn(move || {
+            if events.wait_until(events.baseline + Duration::from_millis(ev.at_ms)) {
+                events.run(&ev);
+            }
+        })
+    }
+
+    /// The admin-API failures so far.
+    pub(crate) fn errors(&self) -> Vec<String> {
+        lock(&self.errors).clone()
+    }
+
     /// Sleeps until `at`; false when the scenario ended first.
     fn wait_until(&self, at: Instant) -> bool {
         let (m, cv) = &self.done;
@@ -128,7 +171,7 @@ impl Events {
         }
     }
 
-    fn cancel(&self) {
+    pub(crate) fn cancel(&self) {
         let (m, cv) = &self.done;
         *lock(m) = true;
         cv.notify_all();
@@ -178,8 +221,7 @@ impl Events {
             }
             // Toggle the SSE proxy off briefly `count` times, `interval_ms`
             // apart, so every open connection is forcibly closed.
-            let count = p.count.unwrap_or(1).max(1);
-            let interval = Duration::from_millis(p.interval_ms.unwrap_or(1000).max(1));
+            let (count, interval) = kill_plan(p);
             let blip = Duration::from_millis(200);
             let mut at = Instant::now();
             for i in 0..count {
@@ -290,13 +332,7 @@ fn run_scenario(rig: &Rig, run: &ScenarioRun, tally: &mut SkipTally) -> Report {
         Err(e) => return fail(out, e),
     };
 
-    let mut events = Events {
-        tp: rig.tp.clone(),
-        baseline: Instant::now(),
-        injections: Mutex::default(),
-        errors: Mutex::default(),
-        done: (Mutex::new(false), Condvar::new()),
-    };
+    let mut events = Events::new(rig.tp.clone());
 
     // Timeline rule 2 (ITD chaos/README): for an init-failure scenario t=0
     // is taken before the init call, an at_ms=0 outage is in place before
@@ -349,17 +385,10 @@ fn run_scenario(rig: &Rig, run: &ScenarioRun, tally: &mut SkipTally) -> Report {
     let events = Arc::new(events);
     let threads: Vec<JoinHandle<()>> = scheduled
         .into_iter()
-        .map(|ev| {
-            let events = Arc::clone(&events);
-            std::thread::spawn(move || {
-                if events.wait_until(events.baseline + Duration::from_millis(ev.at_ms)) {
-                    events.run(&ev);
-                }
-            })
-        })
+        .map(|ev| events.schedule(ev))
         .collect();
 
-    let wall = Duration::from_secs(run.setup.wall_clock_seconds.unwrap_or(30).max(1));
+    let wall = wall_clock(&run.setup);
     let baseline = events.baseline;
     let deadline = baseline + wall;
     let mut states: Vec<ExpState> = run
@@ -411,7 +440,7 @@ fn run_scenario(rig: &Rig, run: &ScenarioRun, tally: &mut SkipTally) -> Report {
                 .push("FAIL  a chaos event thread panicked".to_owned());
         }
     }
-    for e in lock(&events.errors).iter() {
+    for e in &events.errors() {
         out.failed = true;
         out.lines.push(format!("FAIL  chaos event: {e}"));
     }
@@ -517,7 +546,17 @@ fn chaos_single_upstream() {
         }
         let yaml = std::fs::read_to_string(&file)
             .unwrap_or_else(|e| panic!("read {}: {e}", file.display()));
-        let scenario = parse_scenario(&yaml).unwrap_or_else(|e| panic!("{base}: {e}"));
+        // A file that does not parse fails on its own, as Go's per-file
+        // t.Fatalf does; the later scenarios still run.
+        let scenario = match parse_scenario(&yaml) {
+            Ok(s) => s,
+            Err(e) => {
+                ran += 1;
+                eprintln!("--- FAIL: {base}: parse: {e}");
+                failures.push(format!("{base} (parse: {e})"));
+                continue;
+            }
+        };
         for run in &scenario.tests {
             ran += 1;
             eprintln!("=== RUN {base} / {}", run.name);

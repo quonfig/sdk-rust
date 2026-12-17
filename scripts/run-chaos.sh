@@ -14,6 +14,7 @@
 #   CHAOS_ONLY               comma list of scenarios, e.g. "02,05,07,09"
 #   CHAOS_SKIP               comma list of scenarios to skip
 #   CHAOS_POLL_MS            expectation poll interval (default 250)
+#   CHAOS_TIMEOUT            bound on the scenario run (default 70m)
 #   QUONFIG_ITD_DIR          integration-test-data checkout (default ../integration-test-data)
 #
 # Examples:
@@ -45,6 +46,18 @@ export QUONFIG_CHAOS_SESSION="${QUONFIG_CHAOS_SESSION:-sdk-rust-$$-$(date +%s)}"
 export QUONFIG_CHAOS_OWNER_PID=$$
 
 API_PORT="${CHAOS_API_DELIVERY_PORT:-6550}"
+CHAOS_TIMEOUT="${CHAOS_TIMEOUT:-70m}"
+
+# GNU coreutils timeout (Ubuntu runners); gtimeout on macOS with coreutils.
+# Without either the run is unbounded, as before.
+if command -v timeout >/dev/null 2>&1; then
+  TIMEOUT_CMD=(timeout --kill-after=1m "$CHAOS_TIMEOUT")
+elif command -v gtimeout >/dev/null 2>&1; then
+  TIMEOUT_CMD=(gtimeout --kill-after=1m "$CHAOS_TIMEOUT")
+else
+  echo "warning: no timeout/gtimeout; the chaos run has no time bound" >&2
+  TIMEOUT_CMD=()
+fi
 
 cleanup_done=0
 cleanup() {
@@ -98,8 +111,11 @@ CHAOS_UPSTREAM_HOST=host.docker.internal \
   CHAOS_UPSTREAM_HTTP="$API_PORT" \
   "$HARNESS_DIR/start-chaos.sh"
 
-echo "==> running chaos scenarios"
+echo "==> running chaos scenarios (timeout $CHAOS_TIMEOUT)"
+# cargo test has no per-test timeout. Bound the run inside the job's
+# 90-minute budget (sdk-go GO_TEST_TIMEOUT=70m) so a hang fails the run
+# rather than cancelling the job, and the log upload still runs.
 QUONFIG_ITD_DIR="$ITD_DIR" \
   CHAOS_API_DELIVERY_URL="http://127.0.0.1:$API_PORT" \
-  cargo test --locked --features test-hooks --lib chaos::runner::chaos_single_upstream \
+  ${TIMEOUT_CMD[@]+"${TIMEOUT_CMD[@]}"} cargo test --locked --features test-hooks --lib chaos::runner::chaos_single_upstream \
   -- --ignored --exact --nocapture 2>&1 | tee "$SDK_DIR/chaos-run.log"

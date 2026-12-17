@@ -6,8 +6,10 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::runner::{init_failure_mode, scenario_number, selected, split_csv};
-use super::scenario::{Inject, Setup, Toxic};
+use super::runner::{
+    Events, init_failure_mode, kill_plan, scenario_number, selected, split_csv, wall_clock,
+};
+use super::scenario::{Event, Inject, Process, Setup, Toxic};
 use super::toxiproxy::{InjectionState, ToxOp, Toxiproxy, plan_clear, plan_inject};
 use crate::OnInitFailure;
 use crate::test_stub::{HttpStub, StubReply};
@@ -50,6 +52,38 @@ fn init_failure_mode_rejects_what_it_cannot_run() {
     // Init-failure keys without a mode.
     assert!(init_failure_mode(&setup("", Some(2000), false)).is_err());
     assert!(init_failure_mode(&setup("", None, true)).is_err());
+    // Go `InitTimeoutMs != 0`: an explicit 0 without a mode is unset.
+    assert_eq!(init_failure_mode(&setup("", Some(0), false)), Ok(None));
+}
+
+// --- defaults that match Go -------------------------------------------------
+
+#[test]
+fn wall_clock_defaults_like_go() {
+    let w = |secs| {
+        wall_clock(&Setup {
+            wall_clock_seconds: secs,
+            ..Setup::default()
+        })
+    };
+    assert_eq!(w(None), Duration::from_secs(30));
+    // Go `if wallClock <= 0 { 30s }`: an explicit 0 is the default too.
+    assert_eq!(w(Some(0)), Duration::from_secs(30));
+    assert_eq!(w(Some(90)), Duration::from_secs(90));
+}
+
+#[test]
+fn kill_plan_defaults_like_go() {
+    let k = |count, interval_ms| {
+        kill_plan(&Process {
+            action: "kill_sse_proxy".to_owned(),
+            count,
+            interval_ms,
+        })
+    };
+    assert_eq!(k(None, None), (1, Duration::from_secs(1)));
+    assert_eq!(k(Some(0), Some(0)), (1, Duration::from_secs(1)));
+    assert_eq!(k(Some(3), Some(250)), (3, Duration::from_millis(250)));
 }
 
 // --- scenario selection (CHAOS_ONLY, CHAOS_SKIP) ----------------------------
@@ -347,4 +381,93 @@ fn toxiproxy_remove_tolerates_a_missing_toxic() {
     tp.remove_toxic("sse", "gone").expect("404 is fine");
     let (_srv, _, tp) = admin(|_| StubReply::status(500));
     assert!(tp.remove_toxic("sse", "x").is_err());
+}
+
+// --- the chaos event scheduler ----------------------------------------------
+
+fn process_event(at_ms: u64, count: u32, interval_ms: u64) -> Event {
+    Event {
+        at_ms,
+        process: Some(Process {
+            action: "kill_sse_proxy".to_owned(),
+            count: Some(count),
+            interval_ms: Some(interval_ms),
+        }),
+        ..Event::default()
+    }
+}
+
+/// The `(line, body)` pairs the stub saw, without the HTTP version.
+fn sent(seen: &Seen) -> Vec<(String, Value)> {
+    crate::sync::lock(seen)
+        .iter()
+        .map(|(l, b)| {
+            (
+                l.split(" HTTP/").next().unwrap_or_default().to_owned(),
+                b.clone(),
+            )
+        })
+        .collect()
+}
+
+fn toggle(enabled: bool) -> (String, Value) {
+    (
+        "POST /proxies/sse".to_owned(),
+        json!({ "enabled": enabled }),
+    )
+}
+
+#[test]
+fn events_scheduled_after_cancel_never_apply() {
+    let (_srv, seen, tp) = admin(|_| StubReply::json("{}"));
+    let events = Arc::new(Events::new(tp));
+    let t = events.schedule(process_event(300, 1, 1000));
+    events.cancel();
+    let started = std::time::Instant::now();
+    t.join().expect("event thread");
+    // The waiting thread wakes on cancel, not at its at_ms.
+    assert!(started.elapsed() < Duration::from_millis(250));
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(sent(&seen).is_empty(), "{:?}", sent(&seen));
+    assert!(events.errors().is_empty());
+}
+
+#[test]
+fn events_cancelled_mid_blip_still_re_enable_the_proxy() {
+    let (_srv, seen, tp) = admin(|_| StubReply::json("{}"));
+    let events = Arc::new(Events::new(tp));
+    // Three blips 500ms apart; cancel lands inside the first 200ms blip.
+    let t = events.schedule(process_event(0, 3, 500));
+    std::thread::sleep(Duration::from_millis(80));
+    events.cancel();
+    t.join().expect("event thread");
+    assert_eq!(sent(&seen), vec![toggle(false), toggle(true)]);
+    assert!(events.errors().is_empty());
+}
+
+#[test]
+fn events_kill_sse_proxy_sends_count_pairs() {
+    let (_srv, seen, tp) = admin(|_| StubReply::json("{}"));
+    let events = Arc::new(Events::new(tp));
+    let started = std::time::Instant::now();
+    events
+        .schedule(process_event(0, 3, 250))
+        .join()
+        .expect("event thread");
+    // Blips start 250ms apart: the third starts at 500ms and ends at 700ms.
+    assert!(started.elapsed() >= Duration::from_millis(700));
+    let want: Vec<_> = (0..3).flat_map(|_| [toggle(false), toggle(true)]).collect();
+    assert_eq!(sent(&seen), want);
+    events.cancel();
+}
+
+#[test]
+fn events_record_admin_failures() {
+    let (_srv, _, tp) = admin(|_| StubReply::status(500));
+    let events = Arc::new(Events::new(tp));
+    events
+        .schedule(process_event(0, 1, 100))
+        .join()
+        .expect("event thread");
+    assert_eq!(events.errors().len(), 2, "{:?}", events.errors());
 }

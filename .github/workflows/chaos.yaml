@@ -30,7 +30,13 @@ on:
         type: string
         default: smoke
     secrets:
+      # Required: this is the full-chaos gate in front of the publish job, so
+      # a caller that forgets `secrets:` must fail, never skip to green.
       QUONFIG_REPO_TOKEN:
+        required: true
+      # Read only by the Slack step, which never runs under workflow_call;
+      # declared so the secrets context type-checks.
+      SLACK_CI_WEBHOOK:
         required: false
   workflow_dispatch:
     inputs:
@@ -119,10 +125,19 @@ jobs:
         run: docker compose version
 
       - name: Skipped (no api-delivery access token)
+        # Only Dependabot runs may skip. Any other run without the token
+        # (a caller that passed an empty secret, a misconfigured repo) fails,
+        # so a missing token can never pass the release gate.
         if: env.HAS_REPO_TOKEN != 'true'
+        env:
+          ACTOR: ${{ github.actor }}
         run: |
-          echo "QUONFIG_REPO_TOKEN is not available to this run" \
-               "(expected for Dependabot runs). Skipping the chaos harness."
+          if [ "$ACTOR" != "dependabot[bot]" ]; then
+            echo "::error::QUONFIG_REPO_TOKEN is not available to this run (actor ${ACTOR}); the chaos harness cannot run"
+            exit 1
+          fi
+          echo "QUONFIG_REPO_TOKEN is not available to this Dependabot run." \
+               "Skipping the chaos harness."
 
       - name: Run chaos harness
         if: env.HAS_REPO_TOKEN == 'true'
@@ -136,7 +151,9 @@ jobs:
         run: ./scripts/run-chaos.sh
 
       - name: Upload chaos logs on failure
-        if: failure()
+        # cancelled() too: a job that hits timeout-minutes is cancelled, and
+        # its logs are the ones most worth keeping.
+        if: failure() || cancelled()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: chaos-logs-${{ github.run_id }}
