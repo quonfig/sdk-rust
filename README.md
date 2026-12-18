@@ -17,15 +17,19 @@ Full documentation: <https://docs.quonfig.com/docs/sdks/rust>.
 
 ## Install
 
+```sh
+cargo add quonfig
+```
+
+or in `Cargo.toml`:
+
 ```toml
 [dependencies]
 quonfig = "0.1"
 ```
 
-The minimum supported Rust version is 1.85.
-
-> The crate is not on crates.io yet. Until the first release, depend on the
-> repository: `quonfig = { git = "https://github.com/quonfig/sdk-rust" }`.
+The crate is on crates.io: <https://crates.io/crates/quonfig>. The minimum
+supported Rust version is 1.85.
 
 ## Quickstart
 

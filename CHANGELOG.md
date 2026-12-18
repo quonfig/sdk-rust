@@ -8,6 +8,21 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Release workflow (`.github/workflows/release.yml`): pushing a `v*` tag
+  publishes that commit to crates.io through trusted publishing. It refuses a
+  tag that does not match the `Cargo.toml` version and skips a version that is
+  already published.
+
+### Changed
+
+- README: install with `cargo add quonfig` from crates.io.
+
+## [0.1.0] - 2026-12-18
+
+First release, published to crates.io from commit `fac0e98` (tag `v0.1.0`).
+
+### Added
+
 - README: install, quickstart, the typed getters and their outcome table, init
   failure, contexts, secrets, telemetry, shutdown (with `WeakClient` in
   `on_config_update`), logging and dynamic log levels, the panic-hook note,
